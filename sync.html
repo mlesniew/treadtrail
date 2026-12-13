@@ -277,7 +277,13 @@ function fixedPaceStep(now) {
   lastFrame = now;
   if (!document.getElementById('fixedMode').checked || !track.length || video.paused || video.seeking) return;
   const t = video.currentTime, frag = fragmentAt(t);
-  if (!frag || !frag.anchor) return;
+  if (!frag || !frag.anchor || t >= frag.end) {
+    const next = nextFragment(t);
+    // land slightly after the start: a seek may report a time just before it, which would seek again forever
+    if (next) video.currentTime = next.start + 0.05;
+    else video.pause();
+    return;
+  }
   if (virtualDist == null) resetVirtual();
   const target = +document.getElementById('targetInput').dataset.ms;
   virtualDist += target * Math.min(dt, 0.5);

@@ -32,27 +32,35 @@ What we learned from the first dataset (iPhone / Apple Health export + Strava):
   together with the watch, so using **moving time** (each gap counted as 1 s)
   makes video time ≈ moving time + constant offset.
 - Video cuts that don't match a GPS pause also happen (author had technical
-  problems; ~12 s of footage missing). Handle with extra sync points on both
-  sides of the cut.
-- The camera clock and the GPS clock agreed within ~1 s over 28 minutes, so
-  linear interpolation between sync points is enough.
+  problems and then talked to the camera for a few seconds).
+- The camera clock and the GPS clock agreed within ~1 s over 28 minutes: one
+  sync point keeps a whole uncut part of the video in sync, jumps only appear
+  at cuts. Interpolating between sync points on both sides of a cut smears the
+  jump over the whole interval and gives a wrong pace there.
 - YouTube downloads: 720p H.264 mp4 (no audio) and 2160p VP9 webm. 720p is
   fine for desktop tests; 4K stutters when played faster than 1×.
 
 ## Sync file format (`*.sync.json`)
 
+Sync is a list of **fragments**: parts of the video without cuts. Each has one
+anchor pairing a video moment with a track point, which gives a constant offset
+(moving time − video time, slope 1) for the whole fragment. Fragments don't
+overlap; video outside them (intro, the author talking to the camera, outro) is
+not mapped to the track and is skipped in fixed-pace mode.
+
 ```json
 {
   "gpx": "track.gpx",
-  "points": [
-    { "video_s": 161.208, "gpx_index": 197, "gpx_time": "...", "gpx_moving_s": 197 }
+  "fragments": [
+    { "start_s": 0, "end_s": 1833.5,
+      "anchor": { "video_s": 161.208, "gpx_index": 197, "gpx_time": "...", "gpx_moving_s": 197 } }
   ]
 }
 ```
 
-`video_s` ↔ `gpx_index` is the actual pairing; the other fields are
-informational. Video time ↔ moving time is piecewise linear between sync
-points, slope 1 outside them.
+`anchor.video_s` ↔ `anchor.gpx_index` is the actual pairing (`anchor` may be
+`null` while editing); `gpx_time` and `gpx_moving_s` are informational. The
+older `points` format (piecewise-linear interpolation) is not supported.
 
 ## Pace sync (design)
 
@@ -64,6 +72,9 @@ points, slope 1 outside them.
   speed, map it to the desired video time and nudge the rate by the error.
   This prevents drift without visible jumps. Clamp the rate (0.25–4×); the
   upper clamp also fast-forwards through the author's stops.
+- Video outside fragments is skipped (seek to the next fragment's start, pause
+  after the last one); the virtual distance restarts at the new position, so
+  the skipped part costs no extra running.
 - Implemented in `sync.html` ("Run at a fixed pace").
 
 ## Incline (design, not implemented yet)
