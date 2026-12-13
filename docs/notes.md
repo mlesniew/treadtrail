@@ -79,24 +79,43 @@ older `points` format (piecewise-linear interpolation) is not supported.
   (`play.html`), which shows the treadmill speed, the original pace and the
   current playback rate in a thin bar under the video.
 
-## Incline (design, not implemented yet)
+## Incline
 
-- The treadmill changes incline slowly, so:
-  1. build the elevation profile as a function of distance and smooth it,
-  2. split it into segments of roughly constant grade (e.g. Douglas–Peucker
-     with ~1–2 m tolerance, then merge segments shorter than ~150–200 m),
-  3. round to the treadmill's incline step, clamp to its range (Run500 has, as
-     far as we know, no negative incline → downhill = 0 %), skip changes < ~1 %.
-- Send the command ahead of time: change duration = |Δincline| / motor rate
-  (measure it once with a stopwatch); start when the remaining distance to
-  the segment equals half of that duration at the current speed, so the middle
-  of the change lands at the segment start.
+Implemented in `incline.js` and shown in the player (route grade, treadmill
+incline, the next change, and an elevation profile with the treadmill's plan).
+For now the treadmill is assumed to change incline instantly and to have any
+range.
+
+- **Elevation source**: the timed GPX if it has `<ele>`, otherwise a second
+  GPX without timestamps (Strava export) loaded alongside; its points are
+  matched to the track by position (forward-only nearest search, so loops
+  work; trimmed privacy zones get the nearest known elevation).
+- **Profile**: elevation over route distance, every 10 m, moving average
+  ±30 m. The shown grade is over ±25 m.
+- **Segments**: dynamic programming over the profile points picks breakpoints;
+  each segment is the chord between two profile points, scored by the squared
+  deviation of the profile from it plus a fixed cost per segment (≈ 1 m RMS
+  over a minimal segment). Minimal segment length = minimal time between
+  changes (default 60 s) × treadmill speed, so the plan is rebuilt when the
+  speed changes. Missing a summit or the start of a descent costs a lot, so
+  breakpoints land there.
+- **Total climb**: bumps shorter than a segment are averaged out by the chords
+  (Bali, 60 s at 10 km/h: 147 m of 160 m). Climbs and descents are stretched
+  separately to match the profile's totals (net change unchanged), then
+  rounded to the step (default 0.5 %) carrying the rounding error to the next
+  segment, without flipping a segment's direction. Equal neighbours merge.
+  Bali: 160 m route vs 160 m treadmill, 30 changes.
+- Skipped video between fragments is ignored (still counted as route
+  distance).
+- Later, for the real treadmill: clamp to its range (Run500: probably no
+  negative incline) and send the command ahead of time: change duration =
+  |Δincline| / motor rate (measure it once with a stopwatch); start when the
+  remaining distance to the segment equals half of that duration at the
+  current speed, so the middle of the change lands at the segment start.
 
 ## Next steps
 
 - Measure the Run500 incline change rate.
 - Check what the Run500 exposes over BLE (standard FTMS or the proprietary
   Domyos protocol), e.g. with nRF Connect.
-- Script that merges the original track with Strava elevation and produces the
-  incline segments.
 - Eventually: Android TV player app (video + BLE treadmill control).

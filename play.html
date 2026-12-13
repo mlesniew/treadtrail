@@ -8,14 +8,14 @@
   html, body { margin: 0; height: 100%; background: #000; color: #eee; font: 15px system-ui, sans-serif; }
   body { display: flex; flex-direction: column; }
   video { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
-  #progress { height: 6px; background: #333; cursor: pointer; }
-  #progressFill { height: 100%; width: 0; background: #f60; }
-  .bar { display: flex; gap: 18px; align-items: center; padding: 6px 12px; background: #111; white-space: nowrap; }
+  #profile { display: block; width: 100%; height: 56px; background: #1a1a1a; cursor: pointer; }
+  .bar { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; padding: 6px 12px; background: #111; white-space: nowrap; }
   .bar button { background: #333; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 3px 10px; font: inherit; cursor: pointer; }
   .bar button:hover { background: #444; }
   .group { display: flex; gap: 6px; align-items: center; }
   .label { color: #999; font-size: 13px; }
   .big { font-size: 20px; font-weight: bold; font-variant-numeric: tabular-nums; }
+  .small { width: 44px; background: #222; color: #fff; border: 1px solid #555; border-radius: 4px; font: inherit; text-align: center; }
   #targetInput { width: 64px; background: #222; color: #fff; border: 1px solid #555; border-radius: 4px;
                  font: bold 20px system-ui, sans-serif; text-align: center; padding: 1px 4px; }
   #files { font-size: 12px; color: #999; max-width: 230px; }
@@ -25,7 +25,7 @@
 </head>
 <body>
 <video id="video"></video>
-<div id="progress" title="click to jump"><div id="progressFill"></div></div>
+<canvas id="profile" title="click to jump"></canvas>
 <div class="bar">
   <button id="playBtn" title="Space">▶</button>
   <div class="group">
@@ -37,12 +37,18 @@
   </div>
   <div class="group"><span class="label">Original</span> <span class="big" id="orig">–</span></div>
   <div class="group"><span class="label">Rate</span> <span class="big" id="rate">–</span></div>
+  <div class="group"><span class="label">Grade</span> <span class="big" id="grade">–</span></div>
+  <div class="group" id="inclineGroup"><span class="label">Incline</span> <span class="big" id="incline">–</span> <span id="nextIncline"></span></div>
+  <div class="group" title="minimal time between incline changes at the current treadmill speed, and the incline step">
+    <span class="label">every</span><input id="intervalInput" class="small"><span class="label">s, step</span><input id="stepInput" class="small"><span class="label">%</span>
+  </div>
   <div class="group"><span class="label">Route</span> <span id="dist">–</span></div>
   <span id="status"></span>
   <span class="spacer"></span>
   <input type="file" id="files" multiple accept="video/*,.gpx,.json" title="video, GPX and sync JSON (can be picked together)">
   <button id="fsBtn" title="F">⛶</button>
 </div>
+<script src="incline.js"></script>
 <script>
 const video = document.getElementById('video');
 const $ = id => document.getElementById(id);
@@ -56,6 +62,12 @@ let syncData = null;  // raw JSON, applied once the track is loaded too
 let fragments = [];   // {start: s, end: s, anchor: {video: s, idx}}, only anchored ones, sorted, not overlapping
 let target = +(localStorage.getItem('player:target') || 10 / 3.6);  // treadmill speed, m/s
 let unit = localStorage.getItem('player:unit') || 'kmh';
+let eleTrack = null;  // {lat, lon, ele} from a GPX without timestamps (e.g. a Strava export), used when the track has no elevation
+let profile = null;   // smoothed elevation over route distance, see incline.js
+let plan = null;      // treadmill incline segments [{start, end, grade}]
+let profileImage = null;  // the drawn profile without the position marker
+let inclineInterval = +(localStorage.getItem('player:inclineInterval') || 60);  // s
+let inclineStep = +(localStorage.getItem('player:inclineStep') || 0.5);        // %
 
 const haversine = (a, b) => {
   const R = 6371000, rad = Math.PI / 180;
@@ -103,6 +115,7 @@ function setTarget(ms) {
   target = Math.min(Math.max(ms, 1 / 3.6), 30 / 3.6);
   localStorage.setItem('player:target', target);
   $('targetInput').value = fmtSpeed(target, false);
+  updatePlan();  // the minimal segment length depends on the speed
 }
 
 // One step is 0.1 km/h, or 5 s/km in pace units (rounded to the step grid).
@@ -125,6 +138,19 @@ $('targetInput').onchange = e => {
   const ms = parseSpeed(e.target.value);
   setTarget(ms || target);  // invalid input restores the current value
 };
+
+$('intervalInput').value = inclineInterval;
+$('stepInput').value = inclineStep;
+$('intervalInput').onchange = e => {
+  const v = parseFloat(e.target.value);
+  if (v > 0) { inclineInterval = v; localStorage.setItem('player:inclineInterval', v); updatePlan(); }
+  e.target.value = inclineInterval;
+};
+$('stepInput').onchange = e => {
+  const v = parseFloat(e.target.value.replace(',', '.'));
+  if (v > 0) { inclineStep = v; localStorage.setItem('player:inclineStep', v); updatePlan(); }
+  e.target.value = inclineStep;
+};
 setUnit(unit);
 
 // ---------- loading ----------
@@ -138,14 +164,21 @@ $('files').onchange = async e => {
   }
   e.target.value = '';
   applySync();
+  applyElevation();
 };
 
 function loadGpx(name, text) {
   const doc = new DOMParser().parseFromString(text, 'application/xml');
   const pts = [...doc.getElementsByTagNameNS('*', 'trkpt')].map(p => {
     const t = p.getElementsByTagNameNS('*', 'time')[0];
-    return { lat: +p.getAttribute('lat'), lon: +p.getAttribute('lon'), time: t ? new Date(t.textContent) : null };
+    const ele = p.getElementsByTagNameNS('*', 'ele')[0];
+    return { lat: +p.getAttribute('lat'), lon: +p.getAttribute('lon'), time: t ? new Date(t.textContent) : null,
+             ele: ele ? +ele.textContent : null };
   });
+  if (pts.length && !pts[0].time && pts.every(p => p.ele != null)) {
+    eleTrack = pts;  // elevation only, matched to the timed track by position
+    return;
+  }
   if (!pts.length || !pts[0].time) {
     alert('This GPX file has no timestamps. Please pick the original file from the watch.');
     return;
@@ -161,6 +194,23 @@ function loadGpx(name, text) {
   track = pts;
   gpxName = name;
   cache = null;
+}
+
+function applyElevation() {
+  if (!track.length) return;
+  const ele = track.every(p => p.ele != null) ? track.map(p => p.ele) :
+    eleTrack ? Incline.matchElevation(track, eleTrack) : null;
+  if (eleTrack && !ele) alert('The elevation GPX does not match the track.');
+  profile = ele ? Incline.buildProfile(track.map(p => p.dist), ele) : null;
+  updatePlan();
+}
+
+function updatePlan() {
+  plan = profile ? Incline.planIncline(profile, inclineInterval * target, inclineStep) : null;
+  if (plan) $('inclineGroup').title =
+    `Climb: route ${Incline.gain(profile.e).toFixed(0)} m, treadmill ${Incline.planGain(plan).toFixed(0)} m; ` +
+    `${plan.length - 1} incline changes`;
+  drawProfile();
 }
 
 function applySync() {
@@ -257,13 +307,64 @@ function update(now) {
   if (m != null) {
     const d = distAtMoving(m);
     $('dist').textContent = (d / 1000).toFixed(2) + ' / ' + (totalDist() / 1000).toFixed(2) + ' km';
-    $('progressFill').style.width = (100 * d / totalDist()) + '%';
+    drawPosition(d);
   }
+  $('grade').textContent = m != null && profile ? fmtGrade(Incline.gradeAt(profile, distAtMoving(m))) : '–';
+  const seg = m != null && plan ? Incline.segmentAt(plan, distAtMoving(m)) : null;
+  $('incline').textContent = seg ? fmtGrade(seg.grade) : '–';
+  const next = seg && plan[plan.indexOf(seg) + 1];
+  $('nextIncline').textContent = next ? `→ ${fmtGrade(next.grade)} in ${Math.round(next.start - distAtMoving(m))} m` : '';
   $('status').textContent = finished ? 'Finished' :
     !video.src ? 'Load the video' : !track.length ? 'Load the GPX' : !fragments.length ? 'Load the sync JSON' : '';
   requestAnimationFrame(update);
 }
 requestAnimationFrame(update);
+
+// ---------- elevation profile ----------
+const fmtGrade = g => (g > 0.05 ? '+' : '') + g.toFixed(1) + '%';
+
+// The route elevation (grey) and the elevation the treadmill climbs (orange), with the position marker on top.
+function drawProfile() {
+  const c = $('profile'), ctx = c.getContext('2d');
+  c.width = c.clientWidth * devicePixelRatio;
+  c.height = c.clientHeight * devicePixelRatio;
+  ctx.clearRect(0, 0, c.width, c.height);
+  profileImage = null;
+  if (!track.length) return;
+  if (profile) drawElevation(c, ctx);
+  profileImage = ctx.getImageData(0, 0, c.width, c.height);
+}
+
+function drawElevation(c, ctx) {
+  const total = totalDist(), planned = [profile.e[0]];
+  for (const s of plan) planned.push(planned[planned.length - 1] + s.grade / 100 * (s.end - s.start));
+  const lo = Math.min(...profile.e, ...planned), hi = Math.max(...profile.e, ...planned);
+  const X = d => d / total * c.width, Y = e => c.height - 2 - (e - lo) / (hi - lo || 1) * (c.height - 4);
+  ctx.fillStyle = '#555';
+  ctx.beginPath();
+  ctx.moveTo(0, c.height);
+  profile.d.forEach((d, i) => ctx.lineTo(X(d), Y(profile.e[i])));
+  ctx.lineTo(c.width, c.height);
+  ctx.fill();
+  ctx.strokeStyle = '#f60';
+  ctx.lineWidth = 1.5 * devicePixelRatio;
+  ctx.beginPath();
+  ctx.moveTo(0, Y(planned[0]));
+  plan.forEach((s, i) => ctx.lineTo(X(s.end), Y(planned[i + 1])));
+  ctx.stroke();
+}
+window.addEventListener('resize', drawProfile);
+
+function drawPosition(d) {
+  if (!profileImage) return;
+  const c = $('profile'), ctx = c.getContext('2d');
+  ctx.putImageData(profileImage, 0, 0);
+  const x = d / totalDist() * c.width;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+  ctx.fillRect(0, 0, x, c.height);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(x - devicePixelRatio, 0, 2 * devicePixelRatio, c.height);
+}
 
 // ---------- controls ----------
 function togglePlay() {
@@ -275,7 +376,7 @@ function togglePlay() {
 
 $('playBtn').onclick = togglePlay;
 video.onclick = togglePlay;
-$('progress').onclick = e => {
+$('profile').onclick = e => {
   if (!ready()) return;
   const tv = videoAtDist(totalDist() * e.offsetX / e.currentTarget.clientWidth);
   if (tv != null) { finished = false; video.currentTime = tv; }

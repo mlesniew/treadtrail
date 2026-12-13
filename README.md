@@ -19,7 +19,10 @@ Early experiments. Currently there are two tools:
 - **`play.html`** – the player: load the video, the GPX file and the sync JSON
   (they can be picked together) and run. Only the synced fragments are played;
   the video speeds up and slows down to match the treadmill speed, which can be
-  changed at any time (buttons, ↑/↓, or typed in km/h or min/km). No treadmill
-  connection yet.
+  changed at any time (buttons, ↑/↓, or typed in km/h or min/km). With
+  elevation (in the GPX, or a second GPX such as a Strava export) it also
+  shows the route grade and the planned treadmill incline, which changes at
+  most once per a set time (default 60 s) in set steps (default 0.5 %). No
+  treadmill connection yet.
 
 See [`docs/notes.md`](docs/notes.md) for findings and design notes.
