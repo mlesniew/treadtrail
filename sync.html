@@ -276,6 +276,7 @@ function fixedPaceStep(now) {
   const dt = lastFrame == null ? 0 : (now - lastFrame) / 1000;
   lastFrame = now;
   if (!document.getElementById('fixedMode').checked || !track.length || video.paused || video.seeking) return;
+  if (!fragments.some(f => f.anchor)) return;  // nothing synced yet, so there is no pace to follow
   const t = video.currentTime, frag = fragmentAt(t);
   if (!frag || !frag.anchor || t >= frag.end) {
     const next = nextFragment(t);
@@ -381,6 +382,26 @@ function setEnd() {
   save();
 }
 
+const ADJUST_STEP_S = 0.5;
+
+// Moves a fragment's start, end or offset by delta seconds; returns false (and changes nothing) if not allowed.
+function adjustFragment(f, field, delta) {
+  const n = fragments.indexOf(f), prev = fragments[n - 1], next = fragments[n + 1];
+  if (field === 'start') {
+    const v = +(f.start + delta).toFixed(3);
+    if (v < (prev ? prev.end : 0) || v >= f.end) return false;
+    f.start = v;
+  } else if (field === 'end') {
+    const v = +(f.end + delta).toFixed(3);
+    if (v <= f.start || v > (next ? next.start : video.duration)) return false;
+    f.end = v;
+  } else {
+    if (!f.anchor) return false;
+    f.anchor.video = +(f.anchor.video - delta).toFixed(3);  // offset = moving time - anchor video time
+  }
+  return true;
+}
+
 function save() {
   localStorage.setItem('fragments:' + gpxName, JSON.stringify(fragments));
   renderPoints();
@@ -393,10 +414,21 @@ function renderPoints() {
   syncLayer.clearLayers();
   fragments.forEach((f, n) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${n + 1}</td><td>${fmt(f.start)}</td><td>${fmt(f.end)}</td><td>${fmt(f.end - f.start)}</td>
-      <td>${f.anchor ? fmt(offsetOf(f)) : 'no anchor'}</td><td><button title="delete">✕</button></td>`;
+    const adj = field => `<button data-field="${field}" data-delta="-1">−</button><button data-field="${field}" data-delta="1">+</button>`;
+    tr.innerHTML = `<td>${n + 1}</td><td>${fmt(f.start)} ${adj('start')}</td><td>${fmt(f.end)} ${adj('end')}</td>
+      <td>${fmt(f.end - f.start)}</td><td>${f.anchor ? fmt(offsetOf(f)) + ' ' + adj('offset') : 'no anchor'}</td>
+      <td><button class="del" title="delete">✕</button></td>`;
     tr.onclick = () => { video.currentTime = f.start; };
-    tr.querySelector('button').onclick = ev => { ev.stopPropagation(); fragments.splice(n, 1); save(); };
+    tr.querySelector('.del').onclick = ev => { ev.stopPropagation(); fragments.splice(n, 1); save(); };
+    tr.querySelectorAll('[data-field]').forEach(btn => btn.onclick = ev => {
+      ev.stopPropagation();
+      const field = btn.dataset.field;
+      if (!adjustFragment(f, field, +btn.dataset.delta * ADJUST_STEP_S)) return;
+      save();
+      if (field === 'start') video.currentTime = f.start;
+      else if (field === 'end') video.currentTime = f.end;
+      else if (fragmentAt(video.currentTime) !== f) video.currentTime = f.start;
+    });
     body.appendChild(tr);
     if (f.anchor) {
       const p = track[f.anchor.idx];
@@ -424,20 +456,29 @@ document.getElementById('exportBtn').onclick = () => {
   a.click();
 };
 
-document.addEventListener('keydown', e => {
-  if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio') return;
+// Capture phase on window: when the video element has focus, its built-in controls would otherwise
+// handle the same keys too (double seeks, space toggling play twice).
+const HANDLED_KEYS = [' ', 'ArrowLeft', 'ArrowRight', ',', '.', 's', 'S', '[', ']'];
+const ownsKey = e => HANDLED_KEYS.includes(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey &&
+  !(e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio');
+window.addEventListener('keypress', e => { if (ownsKey(e)) { e.preventDefault(); e.stopPropagation(); } }, true);
+window.addEventListener('keyup', e => { if (ownsKey(e)) { e.preventDefault(); e.stopPropagation(); } }, true);
+window.addEventListener('keydown', e => {
+  if (!ownsKey(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
   const step = e.shiftKey ? 1 : 5;
   switch (e.key) {
-    case ' ': e.preventDefault(); video.paused ? video.play() : video.pause(); break;
-    case 'ArrowLeft': e.preventDefault(); video.currentTime -= step; break;
-    case 'ArrowRight': e.preventDefault(); video.currentTime += step; break;
+    case ' ': video.paused ? video.play() : video.pause(); break;
+    case 'ArrowLeft': video.currentTime -= step; break;
+    case 'ArrowRight': video.currentTime += step; break;
     case ',': video.pause(); video.currentTime -= 1 / 30; break;
     case '.': video.pause(); video.currentTime += 1 / 30; break;
     case 's': case 'S': setAnchor(); break;
     case '[': setStart(); break;
     case ']': setEnd(); break;
   }
-});
+}, true);
 </script>
 </body>
 </html>
