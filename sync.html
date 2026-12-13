@@ -260,7 +260,7 @@ const speedAtMoving = m => (distAtMoving(m + SPEED_WINDOW_S) - distAtMoving(m - 
 
 // ---------- fixed pace mode ----------
 // Keep a virtual runner moving at the target speed; steer the playback rate so the video stays at its position.
-let virtualDist = null, lastFrame = null;
+let virtualDist = null, lastFrame = null, lastFrag = null;
 
 function resetVirtual() {
   const m = videoToMoving(video.currentTime);
@@ -284,7 +284,9 @@ function fixedPaceStep(now) {
     else video.pause();
     return;
   }
-  if (virtualDist == null) resetVirtual();
+  // playing across a cut into a touching fragment changes the offset without a seek
+  if (virtualDist == null || frag !== lastFrag) resetVirtual();
+  lastFrag = frag;
   const target = +document.getElementById('targetInput').dataset.ms;
   virtualDist += target * Math.min(dt, 0.5);
   const m = videoToMoving(t);
