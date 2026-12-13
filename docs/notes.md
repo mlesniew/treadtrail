@@ -75,7 +75,9 @@ older `points` format (piecewise-linear interpolation) is not supported.
 - Video outside fragments is skipped (seek to the next fragment's start, pause
   after the last one); the virtual distance restarts at the new position, so
   the skipped part costs no extra running.
-- Implemented in `sync.html` ("Run at a fixed pace").
+- Implemented in `sync.html` ("Run at a fixed pace") and in the player
+  (`play.html`), which shows the treadmill speed, the original pace and the
+  current playback rate in a thin bar under the video.
 
 ## Incline (design, not implemented yet)
 

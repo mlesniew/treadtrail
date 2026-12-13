@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Treadmill player</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; font: 15px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  video { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
+  #progress { height: 6px; background: #333; cursor: pointer; }
+  #progressFill { height: 100%; width: 0; background: #f60; }
+  .bar { display: flex; gap: 18px; align-items: center; padding: 6px 12px; background: #111; white-space: nowrap; }
+  .bar button { background: #333; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 3px 10px; font: inherit; cursor: pointer; }
+  .bar button:hover { background: #444; }
+  .group { display: flex; gap: 6px; align-items: center; }
+  .label { color: #999; font-size: 13px; }
+  .big { font-size: 20px; font-weight: bold; font-variant-numeric: tabular-nums; }
+  #targetInput { width: 64px; background: #222; color: #fff; border: 1px solid #555; border-radius: 4px;
+                 font: bold 20px system-ui, sans-serif; text-align: center; padding: 1px 4px; }
+  #files { font-size: 12px; color: #999; max-width: 230px; }
+  #status { color: #fc6; }
+  .spacer { flex: 1; }
+</style>
+</head>
+<body>
+<video id="video"></video>
+<div id="progress" title="click to jump"><div id="progressFill"></div></div>
+<div class="bar">
+  <button id="playBtn" title="Space">▶</button>
+  <div class="group">
+    <span class="label">Treadmill</span>
+    <button id="slowerBtn" title="↓">−</button>
+    <input id="targetInput">
+    <button id="fasterBtn" title="↑">+</button>
+    <button id="unitBtn" title="switch units">km/h</button>
+  </div>
+  <div class="group"><span class="label">Original</span> <span class="big" id="orig">–</span></div>
+  <div class="group"><span class="label">Rate</span> <span class="big" id="rate">–</span></div>
+  <div class="group"><span class="label">Route</span> <span id="dist">–</span></div>
+  <span id="status"></span>
+  <span class="spacer"></span>
+  <input type="file" id="files" multiple accept="video/*,.gpx,.json" title="video, GPX and sync JSON (can be picked together)">
+  <button id="fsBtn" title="F">⛶</button>
+</div>
+<script>
+const video = document.getElementById('video');
+const $ = id => document.getElementById(id);
+
+const SPEED_WINDOW_S = 10;  // half-width of the window used to smooth the runner's speed
+const MIN_RATE = 0.25, MAX_RATE = 4;
+
+let track = [];       // {lat, lon, time: Date, moving: s, dist: m}
+let gpxName = null;
+let syncData = null;  // raw JSON, applied once the track is loaded too
+let fragments = [];   // {start: s, end: s, anchor: {video: s, idx}}, only anchored ones, sorted, not overlapping
+let target = +(localStorage.getItem('player:target') || 10 / 3.6);  // treadmill speed, m/s
+let unit = localStorage.getItem('player:unit') || 'kmh';
+
+const haversine = (a, b) => {
+  const R = 6371000, rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad, dLon = (b.lon - a.lon) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+
+// Linear interpolation of y(x) over ascending xs; clamped outside the range.
+function interp(x, xs, ys) {
+  const n = xs.length;
+  if (x <= xs[0]) return ys[0];
+  if (x >= xs[n - 1]) return ys[n - 1];
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= x) lo = mid; else hi = mid;
+  }
+  const dx = xs[hi] - xs[lo];
+  return dx ? ys[lo] + (x - xs[lo]) * (ys[hi] - ys[lo]) / dx : ys[lo];
+}
+
+// ---------- units ----------
+function fmtSpeed(ms, withUnit = true) {
+  if (ms == null || isNaN(ms)) return '–';
+  if (unit === 'kmh') return (ms * 3.6).toFixed(1) + (withUnit ? ' km/h' : '');
+  if (ms < 0.5) return '–:––';
+  const s = Math.round(1000 / ms);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + (withUnit ? ' /km' : '');
+}
+
+// Accepts "10" / "10.5" as km/h, or "6", "6:00", "5:30" as min/km. Returns m/s.
+function parseSpeed(text) {
+  text = text.trim().replace(',', '.');
+  if (unit === 'kmh') {
+    const v = parseFloat(text);
+    return v > 0 ? v / 3.6 : null;
+  }
+  const [m, s = '0'] = text.split(':');
+  const secs = parseFloat(m) * 60 + parseFloat(s);
+  return secs > 0 ? 1000 / secs : null;
+}
+
+function setTarget(ms) {
+  target = Math.min(Math.max(ms, 1 / 3.6), 30 / 3.6);
+  localStorage.setItem('player:target', target);
+  $('targetInput').value = fmtSpeed(target, false);
+}
+
+// One step is 0.1 km/h, or 5 s/km in pace units (rounded to the step grid).
+function stepTarget(dir) {
+  if (unit === 'kmh') setTarget((Math.round(target * 36) + dir) / 36);
+  else setTarget(1000 / (Math.round(1000 / target / 5) * 5 - dir * 5));
+}
+
+function setUnit(u) {
+  unit = u;
+  localStorage.setItem('player:unit', unit);
+  $('unitBtn').textContent = unit === 'kmh' ? 'km/h' : 'min/km';
+  setTarget(target);
+}
+
+$('unitBtn').onclick = () => setUnit(unit === 'kmh' ? 'pace' : 'kmh');
+$('fasterBtn').onclick = () => stepTarget(1);
+$('slowerBtn').onclick = () => stepTarget(-1);
+$('targetInput').onchange = e => {
+  const ms = parseSpeed(e.target.value);
+  setTarget(ms || target);  // invalid input restores the current value
+};
+setUnit(unit);
+
+// ---------- loading ----------
+$('files').onchange = async e => {
+  for (const f of e.target.files) {
+    const name = f.name.toLowerCase();
+    if (name.endsWith('.gpx')) loadGpx(f.name, await f.text());
+    else if (name.endsWith('.json')) {
+      try { syncData = JSON.parse(await f.text()); } catch { alert(`${f.name} is not a valid JSON file.`); }
+    } else video.src = URL.createObjectURL(f);
+  }
+  e.target.value = '';
+  applySync();
+};
+
+function loadGpx(name, text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  const pts = [...doc.getElementsByTagNameNS('*', 'trkpt')].map(p => {
+    const t = p.getElementsByTagNameNS('*', 'time')[0];
+    return { lat: +p.getAttribute('lat'), lon: +p.getAttribute('lon'), time: t ? new Date(t.textContent) : null };
+  });
+  if (!pts.length || !pts[0].time) {
+    alert('This GPX file has no timestamps. Please pick the original file from the watch.');
+    return;
+  }
+  pts[0].moving = 0;
+  pts[0].dist = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const dt = (pts[i].time - pts[i - 1].time) / 1000;
+    pts[i].moving = pts[i - 1].moving + Math.min(dt, 1);
+    // distance covered during a recording pause is not part of the video
+    pts[i].dist = pts[i - 1].dist + (dt > 1.5 ? 0 : haversine(pts[i - 1], pts[i]));
+  }
+  track = pts;
+  gpxName = name;
+  cache = null;
+}
+
+function applySync() {
+  fragments = [];
+  if (!track.length || !syncData) return;
+  if (!Array.isArray(syncData.fragments)) { alert('Old sync format is not supported.'); syncData = null; return; }
+  const loaded = syncData.fragments.map(f => ({
+    start: +f.start_s, end: +f.end_s,
+    anchor: f.anchor ? { video: +f.anchor.video_s, idx: +f.anchor.gpx_index } : null
+  })).sort((a, b) => a.start - b.start);
+  const bad = loaded.some((f, n) => !(f.start < f.end) || (n && f.start < loaded[n - 1].end) ||
+    (f.anchor && (isNaN(f.anchor.video) || !(f.anchor.idx >= 0 && f.anchor.idx < track.length))));
+  if (bad) { alert('The sync fragments overlap or do not fit the loaded GPX track.'); return; }
+  if (syncData.gpx && syncData.gpx !== gpxName &&
+      !confirm(`This sync was made for "${syncData.gpx}", but "${gpxName}" is loaded. Use it anyway?`)) return;
+  fragments = loaded.filter(f => f.anchor);  // fragments without an anchor are skipped like any other gap
+  if (!fragments.length) { alert('The sync file has no anchored fragments.'); return; }
+  finished = false;
+  if (video.src) video.currentTime = fragments[0].start + 0.05;
+}
+
+const ready = () => track.length && fragments.length && video.src;
+
+// ---------- mapping video time <-> track ----------
+// Fragment containing video time tv; touching fragments share a boundary, which belongs to the later one.
+const fragmentAt = tv => fragments.find(f => f.start <= tv && tv < f.end) || null;
+const nextFragment = tv => fragments.find(f => f.start > tv) || null;
+const offsetOf = f => track[f.anchor.idx].moving - f.anchor.video;
+function videoToMoving(tv) {
+  const f = fragmentAt(tv);
+  return f ? tv + offsetOf(f) : null;
+}
+
+let cache = null;
+function arrays() {
+  if (!cache) cache = { moving: track.map(p => p.moving), dist: track.map(p => p.dist) };
+  return cache;
+}
+const distAtMoving = m => interp(m, arrays().moving, arrays().dist);
+const movingAtDist = d => interp(d, arrays().dist, arrays().moving);
+const speedAtMoving = m => (distAtMoving(m + SPEED_WINDOW_S) - distAtMoving(m - SPEED_WINDOW_S)) / (2 * SPEED_WINDOW_S);
+const totalDist = () => track[track.length - 1].dist;
+
+// Video time showing route distance d: inside the fragment that covers it, else the start of the next fragment.
+function videoAtDist(d) {
+  const m = movingAtDist(d);
+  for (const f of fragments) {
+    const tv = m - offsetOf(f);
+    if (tv < f.end) return Math.max(tv, f.start + 0.05);
+  }
+  return null;
+}
+
+// ---------- fixed pace playback ----------
+// Keep a virtual runner moving at the treadmill speed; steer the playback rate so the video stays at its position.
+let virtualDist = null, lastFrame = null, lastFrag = null, finished = false;
+
+function resetVirtual() {
+  const m = ready() ? videoToMoving(video.currentTime) : null;
+  virtualDist = m == null ? null : distAtMoving(m);
+}
+video.addEventListener('seeked', resetVirtual);
+
+function step(now) {
+  const dt = lastFrame == null ? 0 : (now - lastFrame) / 1000;
+  lastFrame = now;
+  if (!ready() || video.paused || video.seeking) return;
+  const t = video.currentTime, frag = fragmentAt(t);
+  if (!frag) {
+    const next = nextFragment(t);
+    // land slightly after the start: a seek may report a time just before it, which would seek again forever
+    if (next) video.currentTime = next.start + 0.05;
+    else { video.pause(); finished = true; }
+    return;
+  }
+  // playing across a cut into a touching fragment changes the offset without a seek
+  if (virtualDist == null || frag !== lastFrag) resetVirtual();
+  lastFrag = frag;
+  virtualDist += target * Math.min(dt, 0.5);
+  const runnerSpeed = Math.max(speedAtMoving(t + offsetOf(frag)), 0.3);
+  const desiredVideo = movingAtDist(virtualDist) - offsetOf(frag);
+  const error = desiredVideo - t;
+  // the base rate follows the speed ratio; a gentle correction removes accumulated drift
+  const rate = Math.min(Math.max(target / runnerSpeed + 0.1 * error, MIN_RATE), MAX_RATE);
+  if (Math.abs(rate - video.playbackRate) > 0.01) video.playbackRate = rate;
+}
+
+function update(now) {
+  step(now);
+  $('playBtn').textContent = video.paused ? '▶' : '❚❚';
+  const m = ready() ? videoToMoving(video.currentTime) : null;
+  $('orig').textContent = m == null ? '–' : fmtSpeed(speedAtMoving(m));
+  $('rate').textContent = m == null || video.paused ? '–' : video.playbackRate.toFixed(2) + '×';
+  if (m != null) {
+    const d = distAtMoving(m);
+    $('dist').textContent = (d / 1000).toFixed(2) + ' / ' + (totalDist() / 1000).toFixed(2) + ' km';
+    $('progressFill').style.width = (100 * d / totalDist()) + '%';
+  }
+  $('status').textContent = finished ? 'Finished' :
+    !video.src ? 'Load the video' : !track.length ? 'Load the GPX' : !fragments.length ? 'Load the sync JSON' : '';
+  requestAnimationFrame(update);
+}
+requestAnimationFrame(update);
+
+// ---------- controls ----------
+function togglePlay() {
+  if (!ready()) return;
+  if (!video.paused) { video.pause(); return; }
+  if (finished) { finished = false; video.currentTime = fragments[0].start + 0.05; }
+  video.play();
+}
+
+$('playBtn').onclick = togglePlay;
+video.onclick = togglePlay;
+$('progress').onclick = e => {
+  if (!ready()) return;
+  const tv = videoAtDist(totalDist() * e.offsetX / e.currentTarget.clientWidth);
+  if (tv != null) { finished = false; video.currentTime = tv; }
+};
+const toggleFullscreen = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+$('fsBtn').onclick = toggleFullscreen;
+
+window.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  if (e.target === $('targetInput')) {
+    if (e.key === 'Enter') e.target.blur();  // blur fires onchange
+    return;
+  }
+  const actions = { ' ': togglePlay, ArrowUp: () => stepTarget(1), ArrowDown: () => stepTarget(-1),
+                    f: toggleFullscreen, F: toggleFullscreen };
+  if (!actions[e.key]) return;
+  e.preventDefault();
+  e.target.blur?.();  // a focused button would otherwise also react to Space
+  actions[e.key]();
+});
+</script>
+</body>
+</html>

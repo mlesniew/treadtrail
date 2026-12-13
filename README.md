@@ -9,12 +9,17 @@ same run (GPX/FIT with timestamps).
 
 ## Status
 
-Early experiments. Currently there is one tool:
+Early experiments. Currently there are two tools:
 
 - **`sync.html`** – a single-page tool for aligning a video with its GPS track.
   Open it in a browser (no server needed; the map needs internet access), load
   the video and the GPX file, then pair moments in the video with points on the
   map. It also shows the runner's pace and can play the video at a fixed
   treadmill pace. Sync points can be exported to and loaded from JSON.
+- **`play.html`** – the player: load the video, the GPX file and the sync JSON
+  (they can be picked together) and run. Only the synced fragments are played;
+  the video speeds up and slows down to match the treadmill speed, which can be
+  changed at any time (buttons, ↑/↓, or typed in km/h or min/km). No treadmill
+  connection yet.
 
 See [`docs/notes.md`](docs/notes.md) for findings and design notes.
