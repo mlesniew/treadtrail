@@ -29,10 +29,11 @@
 <header>
   <label>Video: <input type="file" id="videoFile" accept="video/*"></label>
   <label>GPX (with timestamps): <input type="file" id="gpxFile" accept=".gpx"></label>
-  <label>Sync points (JSON): <input type="file" id="syncFile" accept=".json"></label>
+  <label>Sync (JSON): <input type="file" id="syncFile" accept=".json"></label>
   <span class="muted">
     <kbd>Space</kbd> play/pause, <kbd>←</kbd>/<kbd>→</kbd> ±5 s (<kbd>Shift</kbd> ±1 s),
-    <kbd>,</kbd>/<kbd>.</kbd> one frame, click the map to pick a track point, <kbd>S</kbd> add sync point
+    <kbd>,</kbd>/<kbd>.</kbd> one frame, <kbd>[</kbd>/<kbd>]</kbd> fragment start/end,
+    click the map to pick a track point, <kbd>S</kbd> set fragment anchor
   </span>
 </header>
 <main>
@@ -54,17 +55,19 @@
     </div>
     <div class="bar">
       <span>Selected track point: <b id="sel">none</b></span>
-      <button id="addBtn">Add sync point (S)</button>
+      <button id="addBtn">Set anchor (S)</button>
       <button id="exportBtn">Export JSON</button>
     </div>
     <div id="points">
       <table>
-        <thead><tr><th>#</th><th>video time</th><th>GPX moving time</th><th>GPX time (UTC)</th><th>offset</th><th></th></tr></thead>
+        <thead><tr><th>#</th><th>start</th><th>end</th><th>length</th><th>offset</th><th></th></tr></thead>
         <tbody id="pointsBody"></tbody>
       </table>
       <p class="muted">
         "Moving time" is the time since the start of the track with recording pauses removed (each gap counts as 1 s).
-        Without sync points the video is assumed to start at the start of the track.
+        A fragment is a part of the video without cuts; its anchor pairs one video moment with a track point,
+        which gives a constant offset (moving time − video time) for the whole fragment.
+        Video outside fragments is skipped when running at a fixed pace.
       </p>
     </div>
   </div>
@@ -82,7 +85,7 @@ const SPEED_WINDOW_S = 10;  // half-width of the window used to smooth the runne
 
 let track = [];       // {lat, lon, time: Date, moving: s, dist: m}
 let gpxName = null;
-let syncPoints = [];  // {video: s, idx}
+let fragments = [];   // {start: s, end: s, anchor: {video: s, idx} | null}, sorted by start, not overlapping
 let selectedIdx = null;
 
 const selMarker = L.circleMarker([0, 0], { radius: 8, color: '#d00', weight: 3, fill: false });
@@ -197,7 +200,7 @@ document.getElementById('gpxFile').onchange = async e => {
     .addTo(map).bindTooltip('START', { permanent: true, direction: 'top' });
   L.circleMarker([last.lat, last.lon], { radius: 9, color: '#fff', weight: 2, fillColor: '#111', fillOpacity: 1 })
     .addTo(map).bindTooltip('FINISH', { permanent: true, direction: 'top' });
-  syncPoints = JSON.parse(localStorage.getItem('sync:' + gpxName) || '[]');
+  fragments = JSON.parse(localStorage.getItem('fragments:' + gpxName) || '[]');
   renderPoints();
 };
 
@@ -208,25 +211,35 @@ document.getElementById('syncFile').onchange = async e => {
   if (!track.length) { alert('Load the GPX file first.'); return; }
   let data;
   try { data = JSON.parse(await f.text()); } catch { alert('This is not a valid JSON file.'); return; }
-  const points = (data.points || []).map(p => ({ video: +p.video_s, idx: +p.gpx_index }));
-  if (!points.length || points.some(p => isNaN(p.video) || !(p.idx >= 0 && p.idx < track.length))) {
-    alert('The file has no sync points or they do not fit the loaded GPX track.');
+  if (!Array.isArray(data.fragments)) { alert('Old sync format is not supported.'); return; }
+  const loaded = data.fragments.map(f => ({
+    start: +f.start_s, end: +f.end_s,
+    anchor: f.anchor ? { video: +f.anchor.video_s, idx: +f.anchor.gpx_index } : null
+  })).sort((a, b) => a.start - b.start);
+  const bad = loaded.some((f, n) => !(f.start < f.end) || (n && f.start < loaded[n - 1].end) ||
+    (f.anchor && (isNaN(f.anchor.video) || !(f.anchor.idx >= 0 && f.anchor.idx < track.length))));
+  if (!loaded.length || bad) {
+    alert('The file has no fragments, they overlap or they do not fit the loaded GPX track.');
     return;
   }
   if (data.gpx && data.gpx !== gpxName &&
-      !confirm(`These sync points were made for "${data.gpx}", but "${gpxName}" is loaded. Load anyway?`)) return;
-  syncPoints = points.sort((a, b) => a.video - b.video);
+      !confirm(`This sync was made for "${data.gpx}", but "${gpxName}" is loaded. Load anyway?`)) return;
+  fragments = loaded;
   save();
 };
 
 // ---------- mapping video time <-> track ----------
-function syncArrays() {
-  if (!syncPoints.length) return { v: [0], m: [0] };
-  const sp = [...syncPoints].sort((a, b) => a.video - b.video);
-  return { v: sp.map(s => s.video), m: sp.map(s => track[s.idx].moving) };
+// Fragment containing video time tv; touching fragments share a boundary, which belongs to the later one.
+function fragmentAt(tv) {
+  return fragments.find((f, n) => f.start <= tv && (tv < f.end || (n === fragments.length - 1 && tv === f.end))) || null;
 }
-const videoToMoving = tv => { const s = syncArrays(); return interp(tv, s.v, s.m, 1); };
-const movingToVideo = m => { const s = syncArrays(); return interp(m, s.m, s.v, 1); };
+const nextFragment = tv => fragments.find(f => f.anchor && f.start > tv) || null;
+const offsetOf = f => track[f.anchor.idx].moving - f.anchor.video;
+function videoToMoving(tv) {
+  const f = fragmentAt(tv);
+  return f && f.anchor && track.length ? tv + offsetOf(f) : null;
+}
+const movingToVideo = (m, f) => m - offsetOf(f);
 
 let cache = null;  // arrays for fast interpolation, rebuilt when the track changes
 function arrays() {
@@ -249,7 +262,10 @@ const speedAtMoving = m => (distAtMoving(m + SPEED_WINDOW_S) - distAtMoving(m - 
 // Keep a virtual runner moving at the target speed; steer the playback rate so the video stays at its position.
 let virtualDist = null, lastFrame = null;
 
-function resetVirtual() { virtualDist = track.length ? distAtMoving(videoToMoving(video.currentTime)) : null; }
+function resetVirtual() {
+  const m = videoToMoving(video.currentTime);
+  virtualDist = m == null ? null : distAtMoving(m);
+}
 video.addEventListener('seeked', resetVirtual);
 document.getElementById('fixedMode').onchange = e => {
   resetVirtual();
@@ -260,12 +276,14 @@ function fixedPaceStep(now) {
   const dt = lastFrame == null ? 0 : (now - lastFrame) / 1000;
   lastFrame = now;
   if (!document.getElementById('fixedMode').checked || !track.length || video.paused || video.seeking) return;
+  const t = video.currentTime, frag = fragmentAt(t);
+  if (!frag || !frag.anchor) return;
   if (virtualDist == null) resetVirtual();
   const target = +document.getElementById('targetInput').dataset.ms;
   virtualDist += target * Math.min(dt, 0.5);
-  const m = videoToMoving(video.currentTime);
+  const m = videoToMoving(t);
   const runnerSpeed = Math.max(speedAtMoving(m), 0.3);
-  const desiredVideo = movingToVideo(movingAtDist(virtualDist));
+  const desiredVideo = movingToVideo(movingAtDist(virtualDist), frag);
   const error = desiredVideo - video.currentTime;
   // the base rate follows the speed ratio; a gentle correction removes accumulated drift
   const rate = Math.min(Math.max(target / runnerSpeed + 0.1 * error, 0.25), 4);
@@ -279,17 +297,22 @@ function update(now) {
   document.getElementById('rate').textContent = video.playbackRate.toFixed(2) + '×';
   if (track.length) {
     const m = videoToMoving(video.currentTime);
-    document.getElementById('speed').textContent = fmtSpeed(speedAtMoving(m));
-    const p = positionAtMoving(m);
-    posMarker.setLatLng([p.lat, p.lon]).addTo(map);
-    if (document.getElementById('follow').checked && !map.getBounds().pad(-0.2).contains(posMarker.getLatLng()))
-      map.panTo(posMarker.getLatLng(), { animate: false });
+    if (m == null) {
+      document.getElementById('speed').textContent = 'skipped';
+      posMarker.remove();
+    } else {
+      document.getElementById('speed').textContent = fmtSpeed(speedAtMoving(m));
+      const p = positionAtMoving(m);
+      posMarker.setLatLng([p.lat, p.lon]).addTo(map);
+      if (document.getElementById('follow').checked && !map.getBounds().pad(-0.2).contains(posMarker.getLatLng()))
+        map.panTo(posMarker.getLatLng(), { animate: false });
+    }
   }
   requestAnimationFrame(update);
 }
 requestAnimationFrame(update);
 
-// ---------- sync points ----------
+// ---------- fragments ----------
 function nearestIdx(latlng) {
   const k = Math.cos(latlng.lat * Math.PI / 180);
   let best = 0, bestD = Infinity;
@@ -308,16 +331,50 @@ map.on('click', e => {
   document.getElementById('sel').textContent = `#${selectedIdx}, moving time ${fmt(p.moving)}`;
 });
 
-function addSyncPoint() {
+function setAnchor() {
   if (selectedIdx == null) { alert('Click a track point on the map first.'); return; }
   if (!video.src) { alert('Load a video first.'); return; }
-  syncPoints.push({ video: +video.currentTime.toFixed(3), idx: selectedIdx });
-  syncPoints.sort((a, b) => a.video - b.video);
+  const f = fragmentAt(video.currentTime);
+  if (!f) { alert('The video is not inside a fragment. Press [ to start one.'); return; }
+  f.anchor = { video: +video.currentTime.toFixed(3), idx: selectedIdx };
+  save();
+}
+
+// Fragment whose [start, end] range contains t (boundaries included, used for editing).
+const fragmentAround = t => fragments.find(f => f.start <= t && t <= f.end) || null;
+
+const ready = () => {
+  if (!track.length || !video.src) { alert('Load the video and the GPX file first.'); return false; }
+  return true;
+};
+
+function setStart() {
+  if (!ready()) return;
+  const t = +video.currentTime.toFixed(3), f = fragmentAt(t);
+  if (f) {
+    if (t >= f.end) { alert('The start must be before the end of the fragment.'); return; }
+    f.start = t;
+  } else {
+    const next = fragments.find(g => g.start > t);
+    fragments.push({ start: t, end: next ? next.start : +video.duration.toFixed(3), anchor: null });
+    fragments.sort((a, b) => a.start - b.start);
+  }
+  save();
+}
+
+function setEnd() {
+  if (!ready()) return;
+  const t = +video.currentTime.toFixed(3);
+  // in a gap this extends the previous fragment, which cannot overlap the next one
+  const f = fragmentAround(t) || fragments.filter(g => g.start < t).pop();
+  if (!f) { alert('There is no fragment before this point. Press [ to start one.'); return; }
+  if (t <= f.start) { alert('The end must be after the start of the fragment.'); return; }
+  f.end = t;
   save();
 }
 
 function save() {
-  localStorage.setItem('sync:' + gpxName, JSON.stringify(syncPoints));
+  localStorage.setItem('fragments:' + gpxName, JSON.stringify(fragments));
   renderPoints();
   resetVirtual();
 }
@@ -326,27 +383,31 @@ function renderPoints() {
   const body = document.getElementById('pointsBody');
   body.innerHTML = '';
   syncLayer.clearLayers();
-  syncPoints.forEach((s, n) => {
-    const p = track[s.idx];
+  fragments.forEach((f, n) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${n + 1}</td><td>${fmt(s.video)}</td><td>${fmt(p.moving)}</td>
-      <td>${p.time.toISOString().slice(11, 19)}</td><td>${fmt(p.moving - s.video)}</td>
-      <td><button title="delete">✕</button></td>`;
-    tr.onclick = () => { video.currentTime = s.video; map.panTo([p.lat, p.lon]); };
-    tr.querySelector('button').onclick = ev => { ev.stopPropagation(); syncPoints.splice(n, 1); save(); };
+    tr.innerHTML = `<td>${n + 1}</td><td>${fmt(f.start)}</td><td>${fmt(f.end)}</td><td>${fmt(f.end - f.start)}</td>
+      <td>${f.anchor ? fmt(offsetOf(f)) : 'no anchor'}</td><td><button title="delete">✕</button></td>`;
+    tr.onclick = () => { video.currentTime = f.start; };
+    tr.querySelector('button').onclick = ev => { ev.stopPropagation(); fragments.splice(n, 1); save(); };
     body.appendChild(tr);
-    L.marker([p.lat, p.lon]).addTo(syncLayer).bindTooltip(`#${n + 1} @ ${fmt(s.video)}`);
+    if (f.anchor) {
+      const p = track[f.anchor.idx];
+      L.marker([p.lat, p.lon]).addTo(syncLayer).bindTooltip(`#${n + 1} @ ${fmt(f.anchor.video)}`);
+    }
   });
 }
 
-document.getElementById('addBtn').onclick = addSyncPoint;
+document.getElementById('addBtn').onclick = setAnchor;
 
 document.getElementById('exportBtn').onclick = () => {
   const data = {
     gpx: gpxName,
-    points: syncPoints.map(s => ({
-      video_s: s.video, gpx_index: s.idx,
-      gpx_time: track[s.idx].time.toISOString(), gpx_moving_s: track[s.idx].moving
+    fragments: fragments.map(f => ({
+      start_s: f.start, end_s: f.end,
+      anchor: f.anchor && {
+        video_s: f.anchor.video, gpx_index: f.anchor.idx,
+        gpx_time: track[f.anchor.idx].time.toISOString(), gpx_moving_s: track[f.anchor.idx].moving
+      }
     }))
   };
   const a = document.createElement('a');
@@ -364,7 +425,9 @@ document.addEventListener('keydown', e => {
     case 'ArrowRight': e.preventDefault(); video.currentTime += step; break;
     case ',': video.pause(); video.currentTime -= 1 / 30; break;
     case '.': video.pause(); video.currentTime += 1 / 30; break;
-    case 's': case 'S': addSyncPoint(); break;
+    case 's': case 'S': setAnchor(); break;
+    case '[': setStart(); break;
+    case ']': setEnd(); break;
   }
 });
 </script>
