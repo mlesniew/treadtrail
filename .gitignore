@@ -1,0 +1,10 @@
+# Test material (videos, GPS tracks) is not ours to publish
+data/
+*.mp4
+*.webm
+*.mkv
+*.gpx
+*.fit
+
+# Private working notes
+PRIVATE.md

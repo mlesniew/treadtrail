@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Video ↔ GPX sync</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; }
+  header { padding: 6px 10px; background: #f3f3f3; border-bottom: 1px solid #ccc; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  main { flex: 1; display: flex; min-height: 0; }
+  #left { flex: 1.3; display: flex; flex-direction: column; min-width: 0; }
+  video { width: 100%; max-height: 60vh; background: #000; }
+  .bar { padding: 4px 10px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .bar + .bar { border-top: 1px solid #eee; }
+  #points { flex: 1; overflow: auto; padding: 0 10px; }
+  #map { flex: 1; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { padding: 2px 6px; border-bottom: 1px solid #ddd; text-align: left; font-variant-numeric: tabular-nums; }
+  tbody tr:hover { background: #eef; cursor: pointer; }
+  .muted { color: #777; }
+  .big { font-size: 18px; font-weight: bold; font-variant-numeric: tabular-nums; }
+  kbd { border: 1px solid #aaa; border-radius: 3px; padding: 0 3px; font-size: 12px; }
+  #targetInput { width: 70px; }
+</style>
+</head>
+<body>
+<header>
+  <label>Video: <input type="file" id="videoFile" accept="video/*"></label>
+  <label>GPX (with timestamps): <input type="file" id="gpxFile" accept=".gpx"></label>
+  <label>Sync points (JSON): <input type="file" id="syncFile" accept=".json"></label>
+  <span class="muted">
+    <kbd>Space</kbd> play/pause, <kbd>←</kbd>/<kbd>→</kbd> ±5 s (<kbd>Shift</kbd> ±1 s),
+    <kbd>,</kbd>/<kbd>.</kbd> one frame, click the map to pick a track point, <kbd>S</kbd> add sync point
+  </span>
+</header>
+<main>
+  <div id="left">
+    <video id="video" controls></video>
+    <div class="bar">
+      <span>Video: <b id="vt">–</b></span>
+      <span>Runner's pace: <span class="big" id="speed">–</span></span>
+      <span>Units:
+        <label><input type="radio" name="unit" value="kmh" checked> km/h</label>
+        <label><input type="radio" name="unit" value="pace"> min/km</label>
+      </span>
+      <label><input type="checkbox" id="follow" checked> map follows marker</label>
+    </div>
+    <div class="bar">
+      <label><input type="checkbox" id="fixedMode"> Run at a fixed pace:</label>
+      <input id="targetInput" value="10"> <span id="targetUnit">km/h</span>
+      <span class="muted">playback rate: <b id="rate">1.00×</b></span>
+    </div>
+    <div class="bar">
+      <span>Selected track point: <b id="sel">none</b></span>
+      <button id="addBtn">Add sync point (S)</button>
+      <button id="exportBtn">Export JSON</button>
+    </div>
+    <div id="points">
+      <table>
+        <thead><tr><th>#</th><th>video time</th><th>GPX moving time</th><th>GPX time (UTC)</th><th>offset</th><th></th></tr></thead>
+        <tbody id="pointsBody"></tbody>
+      </table>
+      <p class="muted">
+        "Moving time" is the time since the start of the track with recording pauses removed (each gap counts as 1 s).
+        Without sync points the video is assumed to start at the start of the track.
+      </p>
+    </div>
+  </div>
+  <div id="map"></div>
+</main>
+<script>
+const video = document.getElementById('video');
+// keyboard: false, so arrow keys only seek the video and don't pan the map
+const map = L.map('map', { keyboard: false }).setView([0, 0], 2);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '&copy; OpenStreetMap'
+}).addTo(map);
+
+const SPEED_WINDOW_S = 10;  // half-width of the window used to smooth the runner's speed
+
+let track = [];       // {lat, lon, time: Date, moving: s, dist: m}
+let gpxName = null;
+let syncPoints = [];  // {video: s, idx}
+let selectedIdx = null;
+
+const selMarker = L.circleMarker([0, 0], { radius: 8, color: '#d00', weight: 3, fill: false });
+const posMarker = L.circleMarker([0, 0], { radius: 7, color: '#06c', fillColor: '#06c', fillOpacity: 0.9 });
+const syncLayer = L.layerGroup().addTo(map);
+
+const fmt = s => {
+  if (s == null || isNaN(s)) return '–';
+  const sign = s < 0 ? '-' : '';
+  s = Math.abs(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = (s % 60).toFixed(1).padStart(4, '0');
+  return sign + (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + sec;
+};
+
+const haversine = (a, b) => {
+  const R = 6371000, rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad, dLon = (b.lon - a.lon) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+
+// Linear interpolation of y(x) over ascending xs; outside the range extrapolate with the given slope.
+function interp(x, xs, ys, outsideSlope) {
+  const n = xs.length;
+  if (x <= xs[0]) return ys[0] + (x - xs[0]) * outsideSlope;
+  if (x >= xs[n - 1]) return ys[n - 1] + (x - xs[n - 1]) * outsideSlope;
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= x) lo = mid; else hi = mid;
+  }
+  const dx = xs[hi] - xs[lo];
+  return dx ? ys[lo] + (x - xs[lo]) * (ys[hi] - ys[lo]) / dx : ys[lo];
+}
+
+// ---------- units ----------
+const unit = () => document.querySelector('input[name=unit]:checked').value;
+
+function fmtSpeed(ms) {
+  if (ms == null || isNaN(ms)) return '–';
+  if (unit() === 'kmh') return (ms * 3.6).toFixed(1) + ' km/h';
+  if (ms < 0.5) return '–:–– /km';
+  const s = Math.round(1000 / ms);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + ' /km';
+}
+
+// Accepts "10" / "10.5" as km/h, or "6", "6:00", "5:30" as min/km. Returns m/s.
+function parseTarget(text) {
+  text = text.trim().replace(',', '.');
+  if (unit() === 'kmh') {
+    const v = parseFloat(text);
+    return v > 0 ? v / 3.6 : null;
+  }
+  const [m, s = '0'] = text.split(':');
+  const secs = parseFloat(m) * 60 + parseFloat(s);
+  return secs > 0 ? 1000 / secs : null;
+}
+
+// switching units rewrites the target field in the new unit
+document.querySelectorAll('input[name=unit]').forEach(r => r.onchange = () => {
+  document.getElementById('targetUnit').textContent = unit() === 'kmh' ? 'km/h' : 'min/km';
+  const ms = +document.getElementById('targetInput').dataset.ms;
+  if (ms) document.getElementById('targetInput').value = fmtSpeed(ms).split(' ')[0];
+});
+document.getElementById('targetInput').oninput = e => {
+  const ms = parseTarget(e.target.value);
+  if (ms) e.target.dataset.ms = ms;
+};
+document.getElementById('targetInput').dataset.ms = 10 / 3.6;
+
+// ---------- loading ----------
+document.getElementById('videoFile').onchange = e => {
+  const f = e.target.files[0];
+  if (f) video.src = URL.createObjectURL(f);
+};
+
+document.getElementById('gpxFile').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  gpxName = f.name;
+  const doc = new DOMParser().parseFromString(await f.text(), 'application/xml');
+  const pts = [...doc.getElementsByTagNameNS('*', 'trkpt')];
+  track = pts.map(p => {
+    const t = p.getElementsByTagNameNS('*', 'time')[0];
+    return { lat: +p.getAttribute('lat'), lon: +p.getAttribute('lon'), time: t ? new Date(t.textContent) : null };
+  });
+  if (!track.length || !track[0].time) {
+    alert('This GPX file has no timestamps. Please pick the original file from the watch.');
+    track = [];
+    return;
+  }
+  const gaps = [];
+  track[0].moving = 0;
+  track[0].dist = 0;
+  for (let i = 1; i < track.length; i++) {
+    const dt = (track[i].time - track[i - 1].time) / 1000;
+    const isGap = dt > 1.5;
+    if (isGap) gaps.push({ i, dt });
+    track[i].moving = track[i - 1].moving + Math.min(dt, 1);
+    // distance covered during a recording pause is not part of the video
+    track[i].dist = track[i - 1].dist + (isGap ? 0 : haversine(track[i - 1], track[i]));
+  }
+  const line = L.polyline(track.map(p => [p.lat, p.lon]), { color: '#f60', weight: 4 }).addTo(map);
+  map.fitBounds(line.getBounds());
+  for (const g of gaps) {
+    const a = track[g.i - 1], b = track[g.i];
+    L.polyline([[a.lat, a.lon], [b.lat, b.lon]], { color: 'red', dashArray: '6 6', weight: 3 })
+      .addTo(map).bindTooltip(`recording paused: ${Math.round(g.dt)} s`);
+  }
+  const first = track[0], last = track[track.length - 1];
+  L.circleMarker([first.lat, first.lon], { radius: 9, color: '#fff', weight: 2, fillColor: '#1a1', fillOpacity: 1 })
+    .addTo(map).bindTooltip('START', { permanent: true, direction: 'top' });
+  L.circleMarker([last.lat, last.lon], { radius: 9, color: '#fff', weight: 2, fillColor: '#111', fillOpacity: 1 })
+    .addTo(map).bindTooltip('FINISH', { permanent: true, direction: 'top' });
+  syncPoints = JSON.parse(localStorage.getItem('sync:' + gpxName) || '[]');
+  renderPoints();
+};
+
+document.getElementById('syncFile').onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = '';  // allow loading the same file again
+  if (!f) return;
+  if (!track.length) { alert('Load the GPX file first.'); return; }
+  let data;
+  try { data = JSON.parse(await f.text()); } catch { alert('This is not a valid JSON file.'); return; }
+  const points = (data.points || []).map(p => ({ video: +p.video_s, idx: +p.gpx_index }));
+  if (!points.length || points.some(p => isNaN(p.video) || !(p.idx >= 0 && p.idx < track.length))) {
+    alert('The file has no sync points or they do not fit the loaded GPX track.');
+    return;
+  }
+  if (data.gpx && data.gpx !== gpxName &&
+      !confirm(`These sync points were made for "${data.gpx}", but "${gpxName}" is loaded. Load anyway?`)) return;
+  syncPoints = points.sort((a, b) => a.video - b.video);
+  save();
+};
+
+// ---------- mapping video time <-> track ----------
+function syncArrays() {
+  if (!syncPoints.length) return { v: [0], m: [0] };
+  const sp = [...syncPoints].sort((a, b) => a.video - b.video);
+  return { v: sp.map(s => s.video), m: sp.map(s => track[s.idx].moving) };
+}
+const videoToMoving = tv => { const s = syncArrays(); return interp(tv, s.v, s.m, 1); };
+const movingToVideo = m => { const s = syncArrays(); return interp(m, s.m, s.v, 1); };
+
+let cache = null;  // arrays for fast interpolation, rebuilt when the track changes
+function arrays() {
+  if (!cache || cache.track !== track) {
+    cache = { track, moving: track.map(p => p.moving), dist: track.map(p => p.dist),
+              lat: track.map(p => p.lat), lon: track.map(p => p.lon) };
+  }
+  return cache;
+}
+const clampMoving = m => Math.min(Math.max(m, 0), track[track.length - 1].moving);
+const distAtMoving = m => { const a = arrays(); return interp(clampMoving(m), a.moving, a.dist, 0); };
+const movingAtDist = d => { const a = arrays(); return interp(d, a.dist, a.moving, 0); };
+const positionAtMoving = m => {
+  const a = arrays(), mm = clampMoving(m);
+  return { lat: interp(mm, a.moving, a.lat, 0), lon: interp(mm, a.moving, a.lon, 0) };
+};
+const speedAtMoving = m => (distAtMoving(m + SPEED_WINDOW_S) - distAtMoving(m - SPEED_WINDOW_S)) / (2 * SPEED_WINDOW_S);
+
+// ---------- fixed pace mode ----------
+// Keep a virtual runner moving at the target speed; steer the playback rate so the video stays at its position.
+let virtualDist = null, lastFrame = null;
+
+function resetVirtual() { virtualDist = track.length ? distAtMoving(videoToMoving(video.currentTime)) : null; }
+video.addEventListener('seeked', resetVirtual);
+document.getElementById('fixedMode').onchange = e => {
+  resetVirtual();
+  if (!e.target.checked) video.playbackRate = 1;
+};
+
+function fixedPaceStep(now) {
+  const dt = lastFrame == null ? 0 : (now - lastFrame) / 1000;
+  lastFrame = now;
+  if (!document.getElementById('fixedMode').checked || !track.length || video.paused || video.seeking) return;
+  if (virtualDist == null) resetVirtual();
+  const target = +document.getElementById('targetInput').dataset.ms;
+  virtualDist += target * Math.min(dt, 0.5);
+  const m = videoToMoving(video.currentTime);
+  const runnerSpeed = Math.max(speedAtMoving(m), 0.3);
+  const desiredVideo = movingToVideo(movingAtDist(virtualDist));
+  const error = desiredVideo - video.currentTime;
+  // the base rate follows the speed ratio; a gentle correction removes accumulated drift
+  const rate = Math.min(Math.max(target / runnerSpeed + 0.1 * error, 0.25), 4);
+  if (Math.abs(rate - video.playbackRate) > 0.01) video.playbackRate = rate;
+}
+
+// ---------- render loop ----------
+function update(now) {
+  fixedPaceStep(now);
+  document.getElementById('vt').textContent = fmt(video.currentTime);
+  document.getElementById('rate').textContent = video.playbackRate.toFixed(2) + '×';
+  if (track.length) {
+    const m = videoToMoving(video.currentTime);
+    document.getElementById('speed').textContent = fmtSpeed(speedAtMoving(m));
+    const p = positionAtMoving(m);
+    posMarker.setLatLng([p.lat, p.lon]).addTo(map);
+    if (document.getElementById('follow').checked && !map.getBounds().pad(-0.2).contains(posMarker.getLatLng()))
+      map.panTo(posMarker.getLatLng(), { animate: false });
+  }
+  requestAnimationFrame(update);
+}
+requestAnimationFrame(update);
+
+// ---------- sync points ----------
+function nearestIdx(latlng) {
+  const k = Math.cos(latlng.lat * Math.PI / 180);
+  let best = 0, bestD = Infinity;
+  track.forEach((p, i) => {
+    const d = (p.lat - latlng.lat) ** 2 + ((p.lon - latlng.lng) * k) ** 2;
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  return best;
+}
+
+map.on('click', e => {
+  if (!track.length) return;
+  selectedIdx = nearestIdx(e.latlng);
+  const p = track[selectedIdx];
+  selMarker.setLatLng([p.lat, p.lon]).addTo(map);
+  document.getElementById('sel').textContent = `#${selectedIdx}, moving time ${fmt(p.moving)}`;
+});
+
+function addSyncPoint() {
+  if (selectedIdx == null) { alert('Click a track point on the map first.'); return; }
+  if (!video.src) { alert('Load a video first.'); return; }
+  syncPoints.push({ video: +video.currentTime.toFixed(3), idx: selectedIdx });
+  syncPoints.sort((a, b) => a.video - b.video);
+  save();
+}
+
+function save() {
+  localStorage.setItem('sync:' + gpxName, JSON.stringify(syncPoints));
+  renderPoints();
+  resetVirtual();
+}
+
+function renderPoints() {
+  const body = document.getElementById('pointsBody');
+  body.innerHTML = '';
+  syncLayer.clearLayers();
+  syncPoints.forEach((s, n) => {
+    const p = track[s.idx];
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${n + 1}</td><td>${fmt(s.video)}</td><td>${fmt(p.moving)}</td>
+      <td>${p.time.toISOString().slice(11, 19)}</td><td>${fmt(p.moving - s.video)}</td>
+      <td><button title="delete">✕</button></td>`;
+    tr.onclick = () => { video.currentTime = s.video; map.panTo([p.lat, p.lon]); };
+    tr.querySelector('button').onclick = ev => { ev.stopPropagation(); syncPoints.splice(n, 1); save(); };
+    body.appendChild(tr);
+    L.marker([p.lat, p.lon]).addTo(syncLayer).bindTooltip(`#${n + 1} @ ${fmt(s.video)}`);
+  });
+}
+
+document.getElementById('addBtn').onclick = addSyncPoint;
+
+document.getElementById('exportBtn').onclick = () => {
+  const data = {
+    gpx: gpxName,
+    points: syncPoints.map(s => ({
+      video_s: s.video, gpx_index: s.idx,
+      gpx_time: track[s.idx].time.toISOString(), gpx_moving_s: track[s.idx].moving
+    }))
+  };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  a.download = (gpxName || 'track').replace(/\.gpx$/i, '') + '.sync.json';
+  a.click();
+};
+
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio') return;
+  const step = e.shiftKey ? 1 : 5;
+  switch (e.key) {
+    case ' ': e.preventDefault(); video.paused ? video.play() : video.pause(); break;
+    case 'ArrowLeft': e.preventDefault(); video.currentTime -= step; break;
+    case 'ArrowRight': e.preventDefault(); video.currentTime += step; break;
+    case ',': video.pause(); video.currentTime -= 1 / 30; break;
+    case '.': video.pause(); video.currentTime += 1 / 30; break;
+    case 's': case 'S': addSyncPoint(); break;
+  }
+});
+</script>
+</body>
+</html>
