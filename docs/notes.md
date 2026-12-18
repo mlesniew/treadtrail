@@ -40,6 +40,23 @@ What we learned from the first dataset (iPhone / Apple Health export + Strava):
 - YouTube downloads: 720p H.264 mp4 (no audio) and 2160p VP9 webm. 720p is
   fine for desktop tests; 4K stutters when played faster than 1×.
 
+### Strava activities of other athletes
+
+- The GPX button on the activity page gives positions and elevation, **no
+  timestamps**.
+- The page's charts are fed by
+  `/activities/<id>/streams?stream_types[]=time&stream_types[]=latlng&...`
+  (needs a logged-in browser session). It returns one sample per GPX point, with
+  time in seconds from the start (pauses show as jumps), so `streams-to-gpx.py`
+  builds a complete timed track from it (the GPX button is not needed). Strava's terms forbid automated collection: fetch only
+  single activities, with the author's consent.
+- First case (Melasti Beach, Bali): 2526 points, 7 km, one pause of 133 s.
+  The video (https://youtu.be/MMVvpe4Z0wk) has an overlay with a run timer and
+  distance: timer = video time − 95 s for the whole run, the timer is moving
+  time (the camera was paused with the watch), the run ends around 2618 s. So a
+  single fragment is enough. Intro and outro are not part of the run.
+  Video-to-track mapping for this author: see `virtualrunningtv-matches.md`.
+
 ## Sync file format (`*.sync.json`)
 
 Sync is a list of **fragments**: parts of the video without cuts. Each has one

@@ -9,7 +9,7 @@ same run (GPX/FIT with timestamps).
 
 ## Status
 
-Early experiments. Currently there are two tools:
+Early experiments. Currently there are two main tools:
 
 - **`sync.html`** – a single-page tool for aligning a video with its GPS track.
   Open it in a browser (no server needed; the map needs internet access), load
@@ -24,5 +24,8 @@ Early experiments. Currently there are two tools:
   shows the route grade and the planned treadmill incline, which changes at
   most once per a set time (default 60 s) in set steps (default 0.5 %). No
   treadmill connection yet.
+
+There is also **`streams-to-gpx.py`**, which builds a timed GPX track from the
+stream data of a Strava activity (see [`docs/notes.md`](docs/notes.md)).
 
 See [`docs/notes.md`](docs/notes.md) for findings and design notes.
