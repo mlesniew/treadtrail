@@ -51,10 +51,10 @@ What we learned from the first dataset (iPhone / Apple Health export + Strava):
   builds a complete timed track from it (the GPX button is not needed). Strava's terms forbid automated collection: fetch only
   single activities, with the author's consent.
 - First case (Melasti Beach, Bali): 2526 points, 7 km, one pause of 133 s.
-  The video (https://youtu.be/MMVvpe4Z0wk) has an overlay with a run timer and
-  distance: timer = video time − 95 s for the whole run, the timer is moving
-  time (the camera was paused with the watch), the run ends around 2618 s. So a
-  single fragment is enough. Intro and outro are not part of the run.
+  The video (https://youtu.be/MMVvpe4Z0wk) has no cuts: one fragment with one
+  sync point is enough (checked in `sync.html`), offset video − moving time
+  ≈ 92 s. Its run timer and distance overlay shows video − 95 s, so treat such
+  an overlay as good for checking a match, not for exact sync (about 3 s off).
   Video-to-track mapping for this author: see `virtualrunningtv-matches.md`.
 
 ## Sync file format (`*.sync.json`)
