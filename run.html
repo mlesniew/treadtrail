@@ -320,6 +320,8 @@ function step(now) {
   if (!shouldPlay) { if (!video.paused) video.pause(); return; }
   if (video.seeking) return;
   const t = video.currentTime, frag = fragmentAt(t);
+  // the last fragment may end a rounding error after the video; play() on an ended video would restart it
+  if (video.ended) { finish(); return; }
   if (!frag) {
     const next = nextFragment(t);
     // land slightly after the start: a seek may report a time just before it, which would seek again forever
@@ -357,7 +359,8 @@ function steerIncline(seg) {
 
 function update(now) {
   step(now);
-  const running = ready() && treadmill.connected;
+  // during a disconnect the run screen stays (with the warning), so the runner does not hit Connect instead of Reconnect
+  const running = ready() && (treadmill.connected || !$('warning').classList.contains('hidden'));
   $('startPanel').classList.toggle('hidden', running);
   $('overlay').classList.toggle('hidden', !running);
   $('missing').textContent = [!video.src && 'video', !track.length && 'GPX', !fragments.length && 'sync JSON']
