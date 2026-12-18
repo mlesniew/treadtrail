@@ -12,11 +12,17 @@
              text-shadow: 0 0 6px #000, 0 0 2px #000; font-variant-numeric: tabular-nums; }
   .overlay.hidden { display: none; }
   .tile { opacity: 0.85; }
+  /* the bottom of the video is often bright road, so the lower readouts get a backdrop */
+  .bg { background: rgba(0, 0, 0, 0.45); border-radius: 1vh; padding: 0.8vh 1.2vw; justify-self: start; opacity: 1; }
+  .bg.right { justify-self: end; }
+  #pauseMsg { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none;
+              background: rgba(0, 0, 0, 0.55); border-radius: 1.5vh; padding: 2vh 3vw; font-size: 5vh; font-weight: 700; white-space: nowrap; }
+  #pauseMsg.hidden { display: none; }
   .right { text-align: right; justify-self: end; }
   .big { font-size: 7vh; font-weight: 700; line-height: 1; }
   .mid { font-size: 3.6vh; font-weight: 600; line-height: 1.2; }
   .lbl { font-size: 2.2vh; opacity: 0.8; }
-  .nerd { grid-column: 1 / 3; font-size: 1.7vh; opacity: 0.7; margin-top: 1vh; }
+  .nerd { grid-column: 1 / 3; font-size: 1.7vh; margin-top: 1vh; color: #ddd; }
   #profile { position: fixed; left: 0; right: 0; bottom: 0; width: 100%; height: 9vh; opacity: 0.7; cursor: pointer; }
   .panel { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 380px;
            background: rgba(20, 20, 20, 0.92); border: 1px solid #444; border-radius: 10px; padding: 20px 26px;
@@ -42,12 +48,11 @@
   <div class="tile"><div class="big" id="pace">–</div><div class="mid" id="speed">–</div></div>
   <div class="tile right"><div class="big" id="progress">–</div><div class="mid" id="total">–</div></div>
   <div></div><div></div>
-  <div class="tile"><div class="big" id="incline">–</div><div class="mid" id="nextIncline">&nbsp;</div></div>
-  <div class="tile right"><div class="big" id="kcal">–</div><div class="mid" id="climb">–</div></div>
-  <div class="tile"><div class="mid" id="time">–</div></div>
-  <div></div>
-  <div class="nerd" id="nerd"></div>
+  <div class="tile bg"><div class="big" id="incline">–</div><div class="mid" id="climb">–</div><div class="mid" id="nextIncline">&nbsp;</div></div>
+  <div class="tile bg right" style="align-self: end"><div class="big" id="kcal">–</div></div>
+  <div class="nerd bg" id="nerd"></div>
 </div>
+<div id="pauseMsg" class="hidden"></div>
 <canvas id="profile" title="click to jump"></canvas>
 
 <div class="tools">
@@ -361,6 +366,8 @@ function update(now) {
   const d = m == null ? null : distAtMoving(m);
   const seg = d != null && plan ? Incline.segmentAt(plan, d) : null;
   steerIncline(seg);
+  $('pauseMsg').classList.toggle('hidden', !running || target > 0 || finished);
+  $('pauseMsg').textContent = run.dist > 0 ? 'Paused · start the treadmill to continue' : 'Start the treadmill to begin';
   if (running) {
     $('pace').textContent = fmtPace(target) + ' /km';
     $('speed').textContent = fmtKmh(target);
@@ -369,9 +376,8 @@ function update(now) {
       $('total').textContent = `${Math.round(d / totalDist() * 100)} % of ${(totalDist() / 1000).toFixed(2)} km`;
       drawPosition(d);
     }
-    $('time').textContent = fmtTime(run.time);
     $('kcal').textContent = run.kcal + ' kcal';
-    $('climb').textContent = '↑ ' + run.climb.toFixed(0) + ' m';
+    $('climb').textContent = '↑ ' + run.climb.toFixed(0) + ' m climbed';
     $('incline').textContent = sentIncline == null ? '–' : '▲ ' + sentIncline.toFixed(1) + ' %';
     const next = seg && plan.slice(plan.indexOf(seg) + 1).find(s => Ftms.clampIncline(s.grade) !== sentIncline);
     $('nextIncline').textContent = next ? `→ ${Ftms.clampIncline(next.grade).toFixed(1)} % in ${Math.round(next.start - d)} m` : '\u00a0';
