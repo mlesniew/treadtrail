@@ -48,6 +48,7 @@ const Ftms = (() => {
     onDisconnect(cb) { this._disconnect = cb; }
 
     async connect() {
+      if (!navigator.bluetooth) throw new Error('Web Bluetooth is not available in this browser (on Linux enable chrome://flags/#enable-experimental-web-platform-features)');
       this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
       this.device.addEventListener('gattserverdisconnected', () => {
         this.connected = false;
