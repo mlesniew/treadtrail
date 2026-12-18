@@ -165,9 +165,17 @@ vendor services we did not need.
 - **Safety**: when the BLE connection drops, the belt keeps running at the
   last speed. A client must send stop on exit and on errors; the safety key
   stays the last resort.
+- **The remote keeps working** while the treadmill is controlled over BLE, and
+  its changes are reported; `run.html` relies on it (the treadmill owns the
+  speed, the page only sets the incline).
+- **Web Bluetooth** (`run.html`, tested end to end with the Run500): Chrome on
+  Linux exposes `navigator.bluetooth` only with
+  `chrome://flags/#enable-experimental-web-platform-features`, and only on a
+  secure context (`http://localhost` / `127.0.0.1` is fine). The OS may keep
+  the treadmill connected; Chrome still lists it in the device picker.
 
 ## Next steps
 
-- Player control of the treadmill over FTMS (e.g. Web Bluetooth from the
-  player page, or a small local bridge).
+- `run.html`: model the incline motor delay (about 5 s per 1 %), e.g. send
+  the next incline ahead of the segment start.
 - Eventually: Android TV player app (video + BLE treadmill control).

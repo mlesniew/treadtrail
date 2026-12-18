@@ -23,7 +23,16 @@ Early experiments. Currently there are two main tools:
   elevation (in the GPX, or a second GPX such as a Strava export) it also
   shows the route grade and the planned treadmill incline, which changes at
   most once per a set time (default 60 s) in set steps (default 0.5 %). No
-  treadmill connection yet.
+  treadmill connection.
+- **`run.html`** – the same player driven by a Bluetooth FTMS treadmill
+  (tested with a Domyos Run500) through Web Bluetooth in Chrome. The treadmill
+  sets the speed (console or remote), the page sets the incline from the
+  route, pauses with the belt, and stops the treadmill with a run summary at
+  the end. Serve the repository over `http://localhost` (Web Bluetooth needs a
+  secure context); on Linux enable
+  `chrome://flags/#enable-experimental-web-platform-features`. `?sim` replaces
+  the treadmill with a simulated one (↑/↓ speed, Space start/stop,
+  D disconnect).
 
 There is also **`streams-to-gpx.py`**, which builds a timed GPX track from the
 stream data of a Strava activity (see [`docs/notes.md`](docs/notes.md)), and
