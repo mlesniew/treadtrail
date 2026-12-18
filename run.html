@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Treadmill run</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #fff; font: 15px system-ui, sans-serif; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  .overlay { position: fixed; inset: 0; pointer-events: none; padding: 2vh 2.5vw 11vh;
+             display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr auto auto;
+             text-shadow: 0 0 6px #000, 0 0 2px #000; font-variant-numeric: tabular-nums; }
+  .overlay.hidden { display: none; }
+  .tile { opacity: 0.85; }
+  .right { text-align: right; justify-self: end; }
+  .big { font-size: 7vh; font-weight: 700; line-height: 1; }
+  .mid { font-size: 3.6vh; font-weight: 600; line-height: 1.2; }
+  .lbl { font-size: 2.2vh; opacity: 0.8; }
+  .nerd { grid-column: 1 / 3; font-size: 1.7vh; opacity: 0.7; margin-top: 1vh; }
+  #profile { position: fixed; left: 0; right: 0; bottom: 0; width: 100%; height: 9vh; opacity: 0.7; cursor: pointer; }
+  .panel { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 380px;
+           background: rgba(20, 20, 20, 0.92); border: 1px solid #444; border-radius: 10px; padding: 20px 26px;
+           display: flex; flex-direction: column; gap: 14px; }
+  .panel.hidden, #warning.hidden { display: none; }
+  .panel h2 { margin: 0; font-size: 20px; }
+  .panel table { font-size: 22px; border-spacing: 16px 4px; margin: 0 -16px; }
+  .panel td:first-child { color: #aaa; font-size: 16px; }
+  #status, #missing { color: #fc6; }
+  button { background: #333; color: #eee; border: 1px solid #666; border-radius: 5px; padding: 6px 14px; font: inherit; cursor: pointer; }
+  button:hover { background: #444; }
+  .tools { position: fixed; top: 1vh; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; opacity: 0.5; }
+  .tools:hover { opacity: 1; }
+  #warning { position: fixed; left: 0; right: 0; top: 35%; text-align: center; background: rgba(160, 0, 0, 0.85);
+             padding: 24px; font-size: 4vh; font-weight: 700; }
+  #warning button { font-size: 2.5vh; margin-top: 12px; }
+</style>
+</head>
+<body>
+<video id="video"></video>
+
+<div class="overlay hidden" id="overlay">
+  <div class="tile"><div class="big" id="pace">–</div><div class="mid" id="speed">–</div></div>
+  <div class="tile right"><div class="big" id="progress">–</div><div class="mid" id="total">–</div></div>
+  <div></div><div></div>
+  <div class="tile"><div class="big" id="incline">–</div><div class="mid" id="nextIncline">&nbsp;</div></div>
+  <div class="tile right"><div class="big" id="kcal">–</div><div class="mid" id="climb">–</div></div>
+  <div class="tile"><div class="mid" id="time">–</div></div>
+  <div></div>
+  <div class="nerd" id="nerd"></div>
+</div>
+<canvas id="profile" title="click to jump"></canvas>
+
+<div class="tools">
+  <button id="stopBtn" title="stop the treadmill">■ Stop</button>
+  <button id="fsBtn" title="F">⛶</button>
+</div>
+
+<div class="panel" id="startPanel">
+  <h2>Treadmill run</h2>
+  <input type="file" id="files" multiple accept="video/*,.gpx,.json" title="video, GPX and sync JSON (can be picked together)">
+  <button id="connectBtn">Connect treadmill</button>
+  <div id="missing"></div>
+  <div id="status"></div>
+</div>
+
+<div class="panel hidden" id="summary">
+  <h2>Run finished</h2>
+  <table>
+    <tr><td>Time</td><td id="sumTime"></td></tr>
+    <tr><td>Distance</td><td id="sumDist"></td></tr>
+    <tr><td>Average pace</td><td id="sumPace"></td></tr>
+    <tr><td>Energy</td><td id="sumKcal"></td></tr>
+    <tr><td>Climb</td><td id="sumClimb"></td></tr>
+  </table>
+  <button id="closeSummary">Close</button>
+</div>
+
+<div id="warning" class="hidden">
+  Treadmill disconnected – the belt may still be running!<br>
+  <button id="reconnectBtn">Reconnect</button>
+</div>
+
+<script src="incline.js"></script>
+<script src="ftms.js"></script>
+<script>
+const video = document.getElementById('video');
+const $ = id => document.getElementById(id);
+
+const SPEED_WINDOW_S = 10;  // half-width of the window used to smooth the runner's speed
+const MIN_RATE = 0.25, MAX_RATE = 4;
+const INCLINE_INTERVAL_S = 60, INCLINE_STEP = 0.5;
+const PLAN_MIN_SPEED = 8 / 3.6, PLAN_SPEED_CHANGE = 0.5 / 3.6;  // m/s
+const SIM = new URLSearchParams(location.search).has('sim');
+
+let track = [];       // {lat, lon, time: Date, moving: s, dist: m}
+let gpxName = null;
+let syncData = null;  // raw JSON, applied once the track is loaded too
+let fragments = [];   // {start: s, end: s, anchor: {video: s, idx}}, only anchored ones, sorted, not overlapping
+let eleTrack = null;  // {lat, lon, ele} from a GPX without timestamps (e.g. a Strava export)
+let profile = null;   // smoothed elevation over route distance, see incline.js
+let plan = null;      // treadmill incline segments [{start, end, grade}]
+let planSpeed = null; // speed the plan was built for, m/s
+let profileImage = null;
+
+const treadmill = SIM ? new Ftms.SimTreadmill() : new Ftms.BleTreadmill();
+let target = 0;           // treadmill speed, m/s
+let tmIncline = null;     // incline reported by the treadmill (its target)
+let sentIncline = null;   // last incline sent
+let lastKcal = null;
+const run = { dist: 0, time: 0, climb: 0, kcal: 0 };
+let finished = false;
+
+const haversine = (a, b) => {
+  const R = 6371000, rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad, dLon = (b.lon - a.lon) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+
+function interp(x, xs, ys) {
+  const n = xs.length;
+  if (x <= xs[0]) return ys[0];
+  if (x >= xs[n - 1]) return ys[n - 1];
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= x) lo = mid; else hi = mid;
+  }
+  const dx = xs[hi] - xs[lo];
+  return dx ? ys[lo] + (x - xs[lo]) * (ys[hi] - ys[lo]) / dx : ys[lo];
+}
+
+// ---------- formatting ----------
+const fmtKmh = ms => (ms * 3.6).toFixed(1) + ' km/h';
+function fmtPace(ms) {
+  if (!(ms > 0.5)) return '–:––';
+  const s = Math.round(1000 / ms);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+function fmtTime(s) {
+  s = Math.floor(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+}
+const fmtGrade = g => (g > 0.05 ? '+' : '') + g.toFixed(1) + '%';
+
+// ---------- loading ----------
+$('files').onchange = async e => {
+  for (const f of e.target.files) {
+    const name = f.name.toLowerCase();
+    if (name.endsWith('.gpx')) loadGpx(f.name, await f.text());
+    else if (name.endsWith('.json')) {
+      try { syncData = JSON.parse(await f.text()); } catch { alert(`${f.name} is not a valid JSON file.`); }
+    } else video.src = URL.createObjectURL(f);
+  }
+  e.target.value = '';
+  applySync();
+  applyElevation();
+};
+
+function loadGpx(name, text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  const pts = [...doc.getElementsByTagNameNS('*', 'trkpt')].map(p => {
+    const t = p.getElementsByTagNameNS('*', 'time')[0];
+    const ele = p.getElementsByTagNameNS('*', 'ele')[0];
+    return { lat: +p.getAttribute('lat'), lon: +p.getAttribute('lon'), time: t ? new Date(t.textContent) : null,
+             ele: ele ? +ele.textContent : null };
+  });
+  if (pts.length && !pts[0].time && pts.every(p => p.ele != null)) {
+    eleTrack = pts;  // elevation only, matched to the timed track by position
+    return;
+  }
+  if (!pts.length || !pts[0].time) {
+    alert('This GPX file has no timestamps. Please pick the original file from the watch.');
+    return;
+  }
+  pts[0].moving = 0;
+  pts[0].dist = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const dt = (pts[i].time - pts[i - 1].time) / 1000;
+    pts[i].moving = pts[i - 1].moving + Math.min(dt, 1);
+    // distance covered during a recording pause is not part of the video
+    pts[i].dist = pts[i - 1].dist + (dt > 1.5 ? 0 : haversine(pts[i - 1], pts[i]));
+  }
+  track = pts;
+  gpxName = name;
+  cache = null;
+}
+
+function applyElevation() {
+  if (!track.length) return;
+  const ele = track.every(p => p.ele != null) ? track.map(p => p.ele) :
+    eleTrack ? Incline.matchElevation(track, eleTrack) : null;
+  if (eleTrack && !ele) alert('The elevation GPX does not match the track.');
+  profile = ele ? Incline.buildProfile(track.map(p => p.dist), ele) : null;
+  updatePlan();
+}
+
+// The minimal segment length depends on the speed; a floor keeps the plan sane while standing or walking.
+function updatePlan() {
+  planSpeed = Math.max(target, PLAN_MIN_SPEED);
+  plan = profile ? Incline.planIncline(profile, INCLINE_INTERVAL_S * planSpeed, INCLINE_STEP) : null;
+  drawProfile();
+}
+
+function applySync() {
+  fragments = [];
+  if (!track.length || !syncData) return;
+  if (!Array.isArray(syncData.fragments)) { alert('Old sync format is not supported.'); syncData = null; return; }
+  const loaded = syncData.fragments.map(f => ({
+    start: +f.start_s, end: +f.end_s,
+    anchor: f.anchor ? { video: +f.anchor.video_s, idx: +f.anchor.gpx_index } : null
+  })).sort((a, b) => a.start - b.start);
+  const bad = loaded.some((f, n) => !(f.start < f.end) || (n && f.start < loaded[n - 1].end) ||
+    (f.anchor && (isNaN(f.anchor.video) || !(f.anchor.idx >= 0 && f.anchor.idx < track.length))));
+  if (bad) { alert('The sync fragments overlap or do not fit the loaded GPX track.'); return; }
+  if (syncData.gpx && syncData.gpx !== gpxName &&
+      !confirm(`This sync was made for "${syncData.gpx}", but "${gpxName}" is loaded. Use it anyway?`)) return;
+  fragments = loaded.filter(f => f.anchor);
+  if (!fragments.length) { alert('The sync file has no anchored fragments.'); return; }
+  finished = false;
+  if (video.src) video.currentTime = fragments[0].start + 0.05;
+}
+video.addEventListener('loadedmetadata', () => { if (fragments.length) video.currentTime = fragments[0].start + 0.05; });
+
+const ready = () => track.length && fragments.length && video.src;
+
+// ---------- mapping video time <-> track ----------
+// Fragment containing video time tv; touching fragments share a boundary, which belongs to the later one.
+const fragmentAt = tv => fragments.find(f => f.start <= tv && tv < f.end) || null;
+const nextFragment = tv => fragments.find(f => f.start > tv) || null;
+const offsetOf = f => track[f.anchor.idx].moving - f.anchor.video;
+function videoToMoving(tv) {
+  const f = fragmentAt(tv);
+  return f ? tv + offsetOf(f) : null;
+}
+
+let cache = null;
+function arrays() {
+  if (!cache) cache = { moving: track.map(p => p.moving), dist: track.map(p => p.dist) };
+  return cache;
+}
+const distAtMoving = m => interp(m, arrays().moving, arrays().dist);
+const movingAtDist = d => interp(d, arrays().dist, arrays().moving);
+const speedAtMoving = m => (distAtMoving(m + SPEED_WINDOW_S) - distAtMoving(m - SPEED_WINDOW_S)) / (2 * SPEED_WINDOW_S);
+const totalDist = () => track[track.length - 1].dist;
+
+function videoAtDist(d) {
+  const m = movingAtDist(d);
+  for (const f of fragments) {
+    const tv = m - offsetOf(f);
+    if (tv < f.end) return Math.max(tv, f.start + 0.05);
+  }
+  return null;
+}
+
+// ---------- treadmill ----------
+treadmill.onData(d => {
+  if (d.speed != null) target = d.speed;
+  tmIncline = d.incline;
+  if (d.kcal != null) {
+    // the counter restarts when the belt starts; count only increases
+    if (lastKcal != null && d.kcal > lastKcal && d.kcal - lastKcal < 50 && !finished) run.kcal += d.kcal - lastKcal;
+    lastKcal = d.kcal;
+  }
+  if (plan && target > 0 && Math.abs(Math.max(target, PLAN_MIN_SPEED) - planSpeed) >= PLAN_SPEED_CHANGE) updatePlan();
+});
+treadmill.onDisconnect(() => $('warning').classList.remove('hidden'));
+
+async function connect(fn) {
+  $('status').textContent = 'Connecting…';
+  try {
+    await fn();
+    sentIncline = null;  // send the current incline again
+    $('warning').classList.add('hidden');
+    $('status').textContent = '';
+  } catch (e) {
+    $('status').textContent = 'Connection failed: ' + e.message;
+  }
+}
+$('connectBtn').textContent = SIM ? 'Start simulated treadmill' : 'Connect treadmill';
+$('connectBtn').onclick = () => connect(() => treadmill.connect());
+$('reconnectBtn').onclick = () => connect(() => treadmill.reconnect());
+$('stopBtn').onclick = () => treadmill.stop();
+
+function finish() {
+  finished = true;
+  video.pause();
+  treadmill.stop();
+  treadmill.setIncline(0);
+  sentIncline = 0;
+  $('sumTime').textContent = fmtTime(run.time);
+  $('sumDist').textContent = (run.dist / 1000).toFixed(2) + ' km';
+  $('sumPace').textContent = run.dist > 0 ? fmtPace(run.dist / run.time) + ' /km' : '–';
+  $('sumKcal').textContent = run.kcal + ' kcal';
+  $('sumClimb').textContent = run.climb.toFixed(0) + ' m';
+  $('summary').classList.remove('hidden');
+}
+$('closeSummary').onclick = () => $('summary').classList.add('hidden');
+
+// ---------- playback ----------
+// A virtual runner moves at the treadmill speed; the playback rate is steered so the video stays at its position.
+let virtualDist = null, lastFrame = null, lastFrag = null;
+
+function resetVirtual() {
+  const m = ready() ? videoToMoving(video.currentTime) : null;
+  virtualDist = m == null ? null : distAtMoving(m);
+}
+video.addEventListener('seeked', resetVirtual);
+
+function step(now) {
+  const dt = Math.min(lastFrame == null ? 0 : (now - lastFrame) / 1000, 0.5);
+  lastFrame = now;
+  const shouldPlay = ready() && treadmill.connected && target > 0 && !finished;
+  if (!shouldPlay) { if (!video.paused) video.pause(); return; }
+  if (video.seeking) return;
+  const t = video.currentTime, frag = fragmentAt(t);
+  if (!frag) {
+    const next = nextFragment(t);
+    // land slightly after the start: a seek may report a time just before it, which would seek again forever
+    if (next) video.currentTime = next.start + 0.05;
+    else finish();
+    return;
+  }
+  if (video.paused) {
+    // without a click on the page first, Chrome only allows muted playback
+    video.play().catch(() => { video.muted = true; video.play().catch(() => {}); });
+    return;
+  }
+  // playing across a cut into a touching fragment changes the offset without a seek
+  if (virtualDist == null || frag !== lastFrag) resetVirtual();
+  lastFrag = frag;
+  virtualDist += target * dt;
+  run.dist += target * dt;
+  run.time += dt;
+  run.climb += Math.max(sentIncline || 0, 0) / 100 * target * dt;
+  const runnerSpeed = Math.max(speedAtMoving(t + offsetOf(frag)), 0.3);
+  const desiredVideo = movingAtDist(virtualDist) - offsetOf(frag);
+  const error = desiredVideo - t;
+  const rate = Math.min(Math.max(target / runnerSpeed + 0.1 * error, MIN_RATE), MAX_RATE);
+  if (Math.abs(rate - video.playbackRate) > 0.01) video.playbackRate = rate;
+}
+
+// The incline of the plan segment under the current position (also while standing at the start).
+function steerIncline(seg) {
+  if (!seg || finished || !treadmill.connected) return;
+  const want = Ftms.clampIncline(seg.grade);
+  if (want === sentIncline) return;
+  sentIncline = want;
+  treadmill.setIncline(want);
+}
+
+function update(now) {
+  step(now);
+  const running = ready() && treadmill.connected;
+  $('startPanel').classList.toggle('hidden', running);
+  $('overlay').classList.toggle('hidden', !running);
+  $('missing').textContent = [!video.src && 'video', !track.length && 'GPX', !fragments.length && 'sync JSON']
+    .filter(Boolean).map(x => 'Load the ' + x).join(' · ');
+  const m = ready() ? videoToMoving(video.currentTime) : null;
+  const d = m == null ? null : distAtMoving(m);
+  const seg = d != null && plan ? Incline.segmentAt(plan, d) : null;
+  steerIncline(seg);
+  if (running) {
+    $('pace').textContent = fmtPace(target) + ' /km';
+    $('speed').textContent = fmtKmh(target);
+    if (d != null) {
+      $('progress').textContent = (d / 1000).toFixed(2) + ' km';
+      $('total').textContent = `${Math.round(d / totalDist() * 100)} % of ${(totalDist() / 1000).toFixed(2)} km`;
+      drawPosition(d);
+    }
+    $('time').textContent = fmtTime(run.time);
+    $('kcal').textContent = run.kcal + ' kcal';
+    $('climb').textContent = '↑ ' + run.climb.toFixed(0) + ' m';
+    $('incline').textContent = sentIncline == null ? '–' : '▲ ' + sentIncline.toFixed(1) + ' %';
+    const next = seg && plan.slice(plan.indexOf(seg) + 1).find(s => Ftms.clampIncline(s.grade) !== sentIncline);
+    $('nextIncline').textContent = next ? `→ ${Ftms.clampIncline(next.grade).toFixed(1)} % in ${Math.round(next.start - d)} m` : '\u00a0';
+    $('nerd').textContent = [
+      m != null && 'original ' + fmtPace(speedAtMoving(m)) + ' /km',
+      d != null && profile && 'route ' + fmtGrade(Incline.gradeAt(profile, d)),
+      seg && 'plan ' + fmtGrade(seg.grade),
+      !video.paused && 'rate ' + video.playbackRate.toFixed(2) + '×',
+      'treadmill ' + fmtKmh(target) + (tmIncline != null ? ', ' + tmIncline.toFixed(1) + ' %' : ''),
+      treadmill.lastError && 'error: ' + treadmill.lastError,
+      SIM && 'SIM: ↑/↓ speed, Space start/stop, D disconnect',
+    ].filter(Boolean).join(' · ');
+  }
+  keepAwake(!video.paused);
+  requestAnimationFrame(update);
+}
+requestAnimationFrame(update);
+
+// The screen must not go dark during a run.
+let wakeLock = null;
+function keepAwake(on) {
+  if (on && !wakeLock && navigator.wakeLock && document.visibilityState === 'visible') {
+    wakeLock = navigator.wakeLock.request('screen').catch(() => null);
+    wakeLock.then(l => l?.addEventListener('release', () => { wakeLock = null; }));
+  } else if (!on && wakeLock) {
+    wakeLock.then(l => l?.release());
+    wakeLock = null;
+  }
+}
+
+// The belt keeps running when the page goes away.
+window.addEventListener('beforeunload', e => { if (treadmill.connected && target > 0) e.preventDefault(); });
+
+// ---------- elevation profile ----------
+function drawProfile() {
+  const c = $('profile'), ctx = c.getContext('2d');
+  c.width = c.clientWidth * devicePixelRatio;
+  c.height = c.clientHeight * devicePixelRatio;
+  ctx.clearRect(0, 0, c.width, c.height);
+  profileImage = null;
+  if (!track.length) return;
+  if (profile) drawElevation(c, ctx);
+  profileImage = ctx.getImageData(0, 0, c.width, c.height);
+}
+
+// The route elevation (grey) and the elevation the treadmill climbs (orange; descents are flat on the treadmill).
+function drawElevation(c, ctx) {
+  const total = totalDist(), planned = [profile.e[0]];
+  for (const s of plan) planned.push(planned[planned.length - 1] + Ftms.clampIncline(s.grade) / 100 * (s.end - s.start));
+  const lo = Math.min(...profile.e, ...planned), hi = Math.max(...profile.e, ...planned);
+  const X = d => d / total * c.width, Y = e => c.height - 2 - (e - lo) / (hi - lo || 1) * (c.height - 4);
+  ctx.fillStyle = 'rgba(160, 160, 160, 0.6)';
+  ctx.beginPath();
+  ctx.moveTo(0, c.height);
+  profile.d.forEach((d, i) => ctx.lineTo(X(d), Y(profile.e[i])));
+  ctx.lineTo(c.width, c.height);
+  ctx.fill();
+  ctx.strokeStyle = '#f60';
+  ctx.lineWidth = 2 * devicePixelRatio;
+  ctx.beginPath();
+  ctx.moveTo(0, Y(planned[0]));
+  plan.forEach((s, i) => ctx.lineTo(X(s.end), Y(planned[i + 1])));
+  ctx.stroke();
+}
+window.addEventListener('resize', drawProfile);
+
+function drawPosition(d) {
+  if (!profileImage) return;
+  const c = $('profile'), ctx = c.getContext('2d');
+  ctx.putImageData(profileImage, 0, 0);
+  const x = d / totalDist() * c.width;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.15)';
+  ctx.fillRect(0, 0, x, c.height);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(x - devicePixelRatio, 0, 2 * devicePixelRatio, c.height);
+}
+
+// ---------- controls ----------
+$('profile').onclick = e => {
+  if (!ready()) return;
+  const tv = videoAtDist(totalDist() * e.offsetX / e.currentTarget.clientWidth);
+  if (tv != null) { finished = false; $('summary').classList.add('hidden'); video.currentTime = tv; }
+};
+const toggleFullscreen = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+$('fsBtn').onclick = toggleFullscreen;
+
+window.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  const actions = { f: toggleFullscreen, F: toggleFullscreen };
+  if (SIM) Object.assign(actions, {
+    ArrowUp: () => treadmill.speedUp(), ArrowDown: () => treadmill.speedDown(),
+    ' ': () => treadmill.kmh ? treadmill.stop() : treadmill.start(), d: () => treadmill.disconnect(),
+  });
+  if (!actions[e.key]) return;
+  e.preventDefault();
+  e.target.blur?.();  // a focused button would otherwise also react to Space
+  actions[e.key]();
+});
+</script>
+</body>
+</html>
