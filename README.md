@@ -26,6 +26,8 @@ Early experiments. Currently there are two main tools:
   treadmill connection yet.
 
 There is also **`streams-to-gpx.py`**, which builds a timed GPX track from the
-stream data of a Strava activity (see [`docs/notes.md`](docs/notes.md)).
+stream data of a Strava activity (see [`docs/notes.md`](docs/notes.md)), and
+**`ftms-probe.py`**, which reads and controls a Bluetooth FTMS treadmill from
+the command line (used to explore the Domyos Run500).
 
 See [`docs/notes.md`](docs/notes.md) for findings and design notes.

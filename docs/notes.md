@@ -124,15 +124,50 @@ range.
   Bali: 160 m route vs 160 m treadmill, 30 changes.
 - Skipped video between fragments is ignored (still counted as route
   distance).
-- Later, for the real treadmill: clamp to its range (Run500: probably no
-  negative incline) and send the command ahead of time: change duration =
-  |Δincline| / motor rate (measure it once with a stopwatch); start when the
-  remaining distance to the segment equals half of that duration at the
-  current speed, so the middle of the change lands at the segment start.
+- Later, for the real treadmill: clamp to its range (Run500: 0–10 %) and send
+  the command ahead of time: change duration = |Δincline| / motor rate
+  (Run500: about 5 s per 1 %); start when the remaining distance to the
+  segment equals half of that duration at the current speed, so the middle of
+  the change lands at the segment start.
+
+## Treadmill over Bluetooth (Domyos Run500)
+
+Tested on 2026-12-18 from Linux (BlueZ + Python `bleak`). The treadmill
+advertises as `Domyos-TC-xxxx` and speaks the standard **FTMS** (Fitness
+Machine Service, `0x1826`); no proprietary Domyos protocol is needed. It also
+has Device Information (DECATHLON, model 8542707, firmware 0.14.1, software
+1.1.18), Battery, User Data (height, age, weight, gender) and three unknown
+vendor services we did not need.
+
+- If the OS keeps the treadmill connected (paired), it stops advertising and
+  another client cannot find it: disconnect it first.
+- **Ranges** (read from FTMS): speed 1.0–16.0 km/h, step 0.1; incline
+  0–10 %, step 0.5. Target setting features: speed and incline only.
+- **Treadmill Data** (`0x2ACD`, notify, about 5 Hz; flags `0x058C`): speed
+  (0.01 km/h), total distance (m, but changes in 10 m steps), incline (0.1 %)
+  and ramp angle (0.1°), energy (total, per hour, per minute), heart rate
+  (0 without a sensor), elapsed time (s).
+- **Speed and incline in Treadmill Data are targets, not measurements**: they
+  jump to the new value immediately, while the incline motor needs about 15 s
+  for 3 % (up and down alike, so about 5 s per 1 %). Track the real incline
+  ourselves from that rate if needed.
+- **Control Point** (`0x2AD9`, write + indicate), all confirmed with
+  `80 <op> 01` (success): request control `00`, start `07` (belt starts at
+  1.0 km/h), set target speed `02 <uint16 0.01 km/h>`, set target incline
+  `03 <sint16 0.1 %>`, stop `08 01`. Over BLE a target can be set directly
+  (0 → 2 %, 1 → 3 km/h), unlike the console, which steps 0.5 km/h / 1 %.
+- **Fitness Machine Status** (`0x2ADA`) reports changes from the console too:
+  `04` started, `05 <speed>` target speed changed, `06 <incline>` target
+  incline changed, `02 02` paused, `02 01` stopped. So the app can follow
+  manual adjustments made by the runner.
+- **Training Status** (`0x2AD3`): `0D` manual mode while running, `0B` cool
+  down and `01` idle right after stop, then `0F` post-workout.
+- **Safety**: when the BLE connection drops, the belt keeps running at the
+  last speed. A client must send stop on exit and on errors; the safety key
+  stays the last resort.
 
 ## Next steps
 
-- Measure the Run500 incline change rate.
-- Check what the Run500 exposes over BLE (standard FTMS or the proprietary
-  Domyos protocol), e.g. with nRF Connect.
+- Player control of the treadmill over FTMS (e.g. Web Bluetooth from the
+  player page, or a small local bridge).
 - Eventually: Android TV player app (video + BLE treadmill control).
