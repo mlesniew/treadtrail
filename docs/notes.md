@@ -178,4 +178,9 @@ vendor services we did not need.
 
 - `run.html`: model the incline motor delay (about 5 s per 1 %), e.g. send
   the next incline ahead of the segment start.
+- Pace sync where the runner slowed down or stopped (to show something,
+  at traffic lights, talking to the camera; e.g. in the Bali video): the
+  track's speed drops close to zero there, so at treadmill pace the video
+  either speeds up absurdly or jumps. Needs its own design (e.g. cap the
+  rate and let the runner fall behind, or skip such moments).
 - Eventually: Android TV player app (video + BLE treadmill control).

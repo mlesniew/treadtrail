@@ -11,6 +11,7 @@
              display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr auto auto;
              text-shadow: 0 0 6px #000, 0 0 2px #000; font-variant-numeric: tabular-nums; }
   .overlay.hidden { display: none; }
+  body.playing, body.playing * { cursor: none; }
   .tile { opacity: 0.85; }
   /* the bottom of the video is often bright road, so the lower readouts get a backdrop */
   .bg { background: rgba(0, 0, 0, 0.45); border-radius: 1vh; padding: 0.8vh 1.2vw; justify-self: start; opacity: 1; }
@@ -48,8 +49,8 @@
   <div class="tile"><div class="big" id="pace">–</div><div class="mid" id="speed">–</div></div>
   <div class="tile right"><div class="big" id="progress">–</div><div class="mid" id="total">–</div></div>
   <div></div><div></div>
-  <div class="tile bg"><div class="big" id="incline">–</div><div class="mid" id="climb">–</div><div class="mid" id="nextIncline">&nbsp;</div></div>
-  <div class="tile bg right" style="align-self: end"><div class="big" id="kcal">–</div></div>
+  <div class="tile bg" style="text-align: center"><div class="big" id="incline">–</div><div class="mid" id="nextIncline">&nbsp;</div><div class="mid" id="climb">–</div></div>
+  <div></div>
   <div class="nerd bg" id="nerd"></div>
 </div>
 <div id="pauseMsg" class="hidden"></div>
@@ -122,6 +123,7 @@ const haversine = (a, b) => {
   return 2 * R * Math.asin(Math.sqrt(h));
 };
 
+const fmtDist = m => m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(2) + ' km';
 function interp(x, xs, ys) {
   const n = xs.length;
   if (x <= xs[0]) return ys[0];
@@ -225,6 +227,7 @@ function applySync() {
   if (!fragments.length) { alert('The sync file has no anchored fragments.'); return; }
   finished = false;
   if (video.src) video.currentTime = fragments[0].start + 0.05;
+  drawProfile();  // the profile spans the synced fragments only
 }
 video.addEventListener('loadedmetadata', () => { if (fragments.length) video.currentTime = fragments[0].start + 0.05; });
 
@@ -249,6 +252,20 @@ const distAtMoving = m => interp(m, arrays().moving, arrays().dist);
 const movingAtDist = d => interp(d, arrays().dist, arrays().moving);
 const speedAtMoving = m => (distAtMoving(m + SPEED_WINDOW_S) - distAtMoving(m - SPEED_WINDOW_S)) / (2 * SPEED_WINDOW_S);
 const totalDist = () => track[track.length - 1].dist;
+
+// Track distance ranges covered by the synced fragments; the parts of the track outside them (e.g. before the
+// video starts) do not count in the distance shown to the runner or in the profile.
+function coveredRanges() {
+  if (!fragments.length) return [[0, totalDist()]];
+  return fragments.map(f => [distAtMoving(f.start + offsetOf(f)), distAtMoving(f.end + offsetOf(f))]);
+}
+const coveredAt = d => coveredRanges().reduce((sum, [a, b]) => sum + Math.min(Math.max(d - a, 0), b - a), 0);
+const coveredTotal = () => coveredRanges().reduce((sum, [a, b]) => sum + b - a, 0);
+function trackAtCovered(c) {
+  const ranges = coveredRanges();
+  for (const [a, b] of ranges) { if (c <= b - a) return a + c; c -= b - a; }
+  return ranges[ranges.length - 1][1];
+}
 
 function videoAtDist(d) {
   const m = movingAtDist(d);
@@ -375,15 +392,15 @@ function update(now) {
     $('pace').textContent = fmtPace(target) + ' /km';
     $('speed').textContent = fmtKmh(target);
     if (d != null) {
-      $('progress').textContent = (d / 1000).toFixed(2) + ' km';
-      $('total').textContent = `${Math.round(d / totalDist() * 100)} % of ${(totalDist() / 1000).toFixed(2)} km`;
+      const done = coveredAt(d), total = coveredTotal();
+      $('progress').textContent = (done / 1000).toFixed(2) + ' km';
+      $('total').textContent = `${Math.round(done / total * 100)} % of ${(total / 1000).toFixed(2)} km`;
       drawPosition(d);
     }
-    $('kcal').textContent = run.kcal + ' kcal';
-    $('climb').textContent = '↑ ' + run.climb.toFixed(0) + ' m climbed';
+    $('climb').textContent = '∑ ' + run.climb.toFixed(0) + ' m';
     $('incline').textContent = sentIncline == null ? '–' : '▲ ' + sentIncline.toFixed(1) + ' %';
     const next = seg && plan.slice(plan.indexOf(seg) + 1).find(s => Ftms.clampIncline(s.grade) !== sentIncline);
-    $('nextIncline').textContent = next ? `→ ${Ftms.clampIncline(next.grade).toFixed(1)} % in ${Math.round(next.start - d)} m` : '\u00a0';
+    $('nextIncline').textContent = next ? `→ ${Ftms.clampIncline(next.grade).toFixed(1)} % in ${fmtDist(coveredAt(next.start) - coveredAt(d))}` : '\u00a0';
     $('nerd').textContent = [
       m != null && 'original ' + fmtPace(speedAtMoving(m)) + ' /km',
       d != null && profile && 'route ' + fmtGrade(Incline.gradeAt(profile, d)),
@@ -395,6 +412,7 @@ function update(now) {
     ].filter(Boolean).join(' · ');
   }
   keepAwake(!video.paused);
+  document.body.classList.toggle('playing', !video.paused);
   requestAnimationFrame(update);
 }
 requestAnimationFrame(update);
@@ -426,12 +444,16 @@ function drawProfile() {
   profileImage = ctx.getImageData(0, 0, c.width, c.height);
 }
 
-// The route elevation (grey) and the elevation the treadmill climbs (orange; descents are flat on the treadmill).
+// The route elevation (grey) and the planned segments (orange). Descents are drawn as planned, although the
+// treadmill runs them flat; climbs are capped at the treadmill's maximum.
 function drawElevation(c, ctx) {
-  const total = totalDist(), planned = [profile.e[0]];
-  for (const s of plan) planned.push(planned[planned.length - 1] + Ftms.clampIncline(s.grade) / 100 * (s.end - s.start));
+  const total = coveredTotal(), planned = [profile.e[0]];
+  for (const s of plan) {
+    const grade = s.grade < 0 ? s.grade : Ftms.clampIncline(s.grade);
+    planned.push(planned[planned.length - 1] + grade / 100 * (s.end - s.start));
+  }
   const lo = Math.min(...profile.e, ...planned), hi = Math.max(...profile.e, ...planned);
-  const X = d => d / total * c.width, Y = e => c.height - 2 - (e - lo) / (hi - lo || 1) * (c.height - 4);
+  const X = d => coveredAt(d) / total * c.width, Y = e => c.height - 2 - (e - lo) / (hi - lo || 1) * (c.height - 4);
   ctx.fillStyle = 'rgba(160, 160, 160, 0.6)';
   ctx.beginPath();
   ctx.moveTo(0, c.height);
@@ -451,7 +473,7 @@ function drawPosition(d) {
   if (!profileImage) return;
   const c = $('profile'), ctx = c.getContext('2d');
   ctx.putImageData(profileImage, 0, 0);
-  const x = d / totalDist() * c.width;
+  const x = coveredAt(d) / coveredTotal() * c.width;
   ctx.fillStyle = 'rgba(255, 255, 255, 0.15)';
   ctx.fillRect(0, 0, x, c.height);
   ctx.fillStyle = '#fff';
@@ -461,7 +483,7 @@ function drawPosition(d) {
 // ---------- controls ----------
 $('profile').onclick = e => {
   if (!ready()) return;
-  const tv = videoAtDist(totalDist() * e.offsetX / e.currentTarget.clientWidth);
+  const tv = videoAtDist(trackAtCovered(coveredTotal() * e.offsetX / e.currentTarget.clientWidth));
   if (tv != null) { finished = false; $('summary').classList.add('hidden'); video.currentTime = tv; }
 };
 const toggleFullscreen = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
