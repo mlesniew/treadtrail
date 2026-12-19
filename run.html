@@ -444,27 +444,37 @@ function drawProfile() {
   profileImage = ctx.getImageData(0, 0, c.width, c.height);
 }
 
-// The route elevation (grey) and the planned segments (orange). Descents are drawn as planned, although the
-// treadmill runs them flat; climbs are capped at the treadmill's maximum.
+// The route elevation (grey) and the planned segments (orange), over the synced fragments only. Descents are drawn
+// as planned, although the treadmill runs them flat; climbs are capped at the treadmill's maximum. The elevation
+// change across a cut between fragments is left out, so the profile stays flat there, as the run does.
 function drawElevation(c, ctx) {
-  const total = coveredTotal(), planned = [profile.e[0]];
+  const total = coveredTotal(), ranges = coveredRanges(), eAt = d => interp(d, profile.d, profile.e);
+  const grey = [];  // [covered distance, elevation without the jumps at cuts]
+  let shift = 0;
+  ranges.forEach(([a, b], n) => {
+    if (n) shift += eAt(a) - eAt(ranges[n - 1][1]);
+    const ds = [a, ...profile.d.filter(d => d > a && d < b), b];
+    for (const d of ds) grey.push([coveredAt(d), eAt(d) - shift]);
+  });
+  const planned = [grey[0][1]];
   for (const s of plan) {
     const grade = s.grade < 0 ? s.grade : Ftms.clampIncline(s.grade);
-    planned.push(planned[planned.length - 1] + grade / 100 * (s.end - s.start));
+    planned.push(planned[planned.length - 1] + grade / 100 * (coveredAt(s.end) - coveredAt(s.start)));
   }
-  const lo = Math.min(...profile.e, ...planned), hi = Math.max(...profile.e, ...planned);
-  const X = d => coveredAt(d) / total * c.width, Y = e => c.height - 2 - (e - lo) / (hi - lo || 1) * (c.height - 4);
+  const es = grey.map(g => g[1]);
+  const lo = Math.min(...es, ...planned), hi = Math.max(...es, ...planned);
+  const X = cd => cd / total * c.width, Y = e => c.height - 2 - (e - lo) / (hi - lo || 1) * (c.height - 4);
   ctx.fillStyle = 'rgba(160, 160, 160, 0.6)';
   ctx.beginPath();
   ctx.moveTo(0, c.height);
-  profile.d.forEach((d, i) => ctx.lineTo(X(d), Y(profile.e[i])));
+  grey.forEach(([cd, e]) => ctx.lineTo(X(cd), Y(e)));
   ctx.lineTo(c.width, c.height);
   ctx.fill();
   ctx.strokeStyle = '#f60';
   ctx.lineWidth = 2 * devicePixelRatio;
   ctx.beginPath();
   ctx.moveTo(0, Y(planned[0]));
-  plan.forEach((s, i) => ctx.lineTo(X(s.end), Y(planned[i + 1])));
+  plan.forEach((s, i) => ctx.lineTo(X(coveredAt(s.end)), Y(planned[i + 1])));
   ctx.stroke();
 }
 window.addEventListener('resize', drawProfile);
